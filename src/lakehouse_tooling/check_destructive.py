@@ -141,7 +141,11 @@ def _verificar_base(raiz: Path, base: str) -> str | None:
 # falló con «the deployment requires destructive actions».
 # --------------------------------------------------------------------------------------------
 
-#: Lo que se lee cuando una revisión no tiene `databricks.yml` o no declara `include`.
+#: La raíz del bundle: el CLI acepta las dos extensiones.
+ARCHIVOS_RAIZ = ("databricks.yml", "databricks.yaml")
+
+#: Lo que se lee cuando una revisión NO tiene raíz de bundle (repos de prueba, proyectos a medio
+#: armar). Con raíz y sin `include`, el CLI no lee nada más, y aquí tampoco.
 INCLUDE_POR_DEFECTO = ("resources/*.yml", "resources/*.yaml")
 
 #: Nombre del único despliegue de un bundle que no declara targets. No se imprime.
@@ -185,7 +189,18 @@ CONSECUENCIA_DE_BORRAR = {
     "schemas": "El deploy borra el esquema, y con él lo que contiene.",
 }
 
-_VARIABLE = re.compile(r"\$\{var\.([A-Za-z0-9_]+)\}")
+#: Campos que, al cambiar, obligan (pipelines) o pueden obligar (los demás) a recrear el recurso.
+#: Para volúmenes y esquemas no se verificó campo por campo qué recrea y qué se actualiza en sitio:
+#: van los que definen dónde vive el objeto, del lado visible.
+CAMPOS_QUE_RECREAN_POR_TIPO = {
+    "pipelines": CAMPOS_QUE_RECREAN,
+    "volumes": ("catalog_name", "schema_name", "name", "volume_type", "storage_location"),
+    "schemas": ("catalog_name", "name", "storage_root"),
+}
+
+#: Una referencia `${a.b.c}` con la gramática de nombres del CLI (admite `-` y `_` intermedios).
+_SEGMENTO = r"[a-zA-Z]+(?:[-_]*[a-zA-Z0-9]+)*"
+_REFERENCIA = re.compile(r"\$\{(" + _SEGMENTO + r"(?:\." + _SEGMENTO + r")*)\}")
 
 
 @dataclass
@@ -194,17 +209,27 @@ class _Despliegue:
 
     recursos: dict[str, dict[str, dict]]  # {tipo: {clave: definición}}
     variables: dict[str, object]
+    bundle: dict
 
 
-def _cargar_yaml(texto: str | None) -> dict:
+def _cargar_yaml(texto: str | None, ruta: str, base: str | None) -> dict:
+    """El YAML de un archivo del bundle. Uno roto es un error, no un archivo vacío.
+
+    Hasta el 04/12/2026 un YAML roto se leía como `{}`: si estaba roto en la base, todo lo que
+    declaraba «no existía antes», y quitarlo salía en verde.
+    """
     if not texto:
         return {}
+    donde = f"en la revisión base ({base})" if base else "en el cambio"
     try:
         datos = yaml.safe_load(texto)
-    except yaml.YAMLError:
-        # Un YAML roto lo reporta el `bundle validate`; aquí solo significa "no puedo comparar".
+    except yaml.YAMLError as exc:
+        raise ErrorDeProyecto(f"{ruta} no es YAML válido {donde}: {exc}") from exc
+    if datos is None:
         return {}
-    return datos if isinstance(datos, dict) else {}
+    if not isinstance(datos, dict):
+        raise ErrorDeProyecto(f"{ruta} {donde} no es un mapeo de YAML.")
+    return datos
 
 
 def _leer(raiz: Path, base: str | None, ruta: str) -> str | None:
@@ -217,34 +242,34 @@ def _leer(raiz: Path, base: str | None, ruta: str) -> str | None:
 
 def _archivos(raiz: Path, base: str | None) -> list[str]:
     """Rutas relativas de los archivos del repo, en el árbol de trabajo o en la revisión base."""
+    # `-z`: sin él, git entrecomilla y escapa las rutas no ASCII (`core.quotePath`) y
+    # `resources/tablero_práctica.yml` no casaba con ningún patrón.
     if base is None:
-        _, salida = _git(raiz, "ls-files", "--cached", "--others", "--exclude-standard")
+        _, salida = _git(raiz, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
     else:
-        _, salida = _git(raiz, "ls-tree", "-r", "--name-only", base)
-    return [ln.strip() for ln in salida.splitlines() if ln.strip()]
+        _, salida = _git(raiz, "ls-tree", "-r", "-z", "--name-only", base)
+    return [ruta for ruta in salida.split("\0") if ruta]
 
 
 def _patron_a_regex(patron: str) -> re.Pattern[str]:
-    """Un glob de `include` como regex: `*` no cruza carpetas y `**/` cruza cualquier número.
+    """Un glob de `include` como regex, con la semántica del CLI.
 
-    No es `fnmatch`, cuyo `*` también casa con `/` y metería `resources/sub/x.yml` en
-    `resources/*.yml`, que el CLI no lee.
+    `*` no cruza carpetas, y `**` tampoco: el CLI (1.11) usa el glob de Go, donde `**` vale lo
+    mismo que `*` (con `resources/**/*.yml` leyó `resources/sub/b.yml`, no `resources/a.yml` ni
+    `resources/sub/deep/c.yml`). Un `./` al principio se ignora, como lo ignora el CLI. No es
+    `fnmatch`, cuyo `*` también casa con `/`.
     """
-    partes, i = [], 0
-    while i < len(patron):
-        if patron.startswith("**/", i):
-            partes.append("(?:.*/)?")
-            i += 3
-        elif patron[i] == "*":
+    while patron.startswith("./"):
+        patron = patron[2:]
+    partes = []
+    for caracter in patron:
+        if caracter == "*":
             partes.append("[^/]*")
-            i += 1
-        elif patron[i] == "?":
+        elif caracter == "?":
             partes.append("[^/]")
-            i += 1
         else:
-            partes.append(re.escape(patron[i]))
-            i += 1
-    return re.compile("".join(partes) + r"\Z")
+            partes.append(re.escape(caracter))
+    return re.compile(re.sub(r"(?:\[\^/\]\*)+", "[^/]*", "".join(partes)) + r"\Z")
 
 
 def _fusionar(destino: dict, origen: dict) -> None:
@@ -258,27 +283,39 @@ def _fusionar(destino: dict, origen: dict) -> None:
 
 def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
     """{target: lo que despliega} según el bundle de una revisión."""
-    principal = _cargar_yaml(_leer(raiz, base, "databricks.yml"))
-    patrones = principal.get("include") or INCLUDE_POR_DEFECTO
+    archivo_raiz, principal = None, {}
+    for candidato in ARCHIVOS_RAIZ:
+        texto = _leer(raiz, base, candidato)
+        if texto is not None:
+            archivo_raiz, principal = candidato, _cargar_yaml(texto, candidato, base)
+            break
+    if archivo_raiz is None:
+        patrones = INCLUDE_POR_DEFECTO
+    else:
+        patrones = principal.get("include") or []
     regexes = [_patron_a_regex(str(p)) for p in patrones]
     incluidos = sorted(
         ruta
         for ruta in _archivos(raiz, base)
-        if ruta != "databricks.yml" and any(rx.match(ruta) for rx in regexes)
+        if ruta not in ARCHIVOS_RAIZ and any(rx.match(ruta) for rx in regexes)
     )
-    documentos = [principal, *(_cargar_yaml(_leer(raiz, base, r)) for r in incluidos)]
+    documentos = [principal, *(_cargar_yaml(_leer(raiz, base, r), r, base) for r in incluidos)]
 
     comunes: dict = {}
     defaults: dict[str, object] = {}
     por_target: dict[str, dict] = {}
     variables_por_target: dict[str, dict] = {}
+    bundle_comun: dict = {}
+    bundle_por_target: dict[str, dict] = {}
     for doc in documentos:
-        _fusionar(comunes, doc.get("resources") or {})
+        _fusionar(comunes, _mapeo(doc.get("resources")))
+        _fusionar(bundle_comun, _mapeo(doc.get("bundle")))
         for nombre, spec in (doc.get("variables") or {}).items():
             defaults[nombre] = spec.get("default") if isinstance(spec, dict) else spec
         for target, definicion in (doc.get("targets") or {}).items():
             definicion = definicion if isinstance(definicion, dict) else {}
-            _fusionar(por_target.setdefault(target, {}), definicion.get("resources") or {})
+            _fusionar(por_target.setdefault(target, {}), _mapeo(definicion.get("resources")))
+            _fusionar(bundle_por_target.setdefault(target, {}), _mapeo(definicion.get("bundle")))
             _fusionar(
                 variables_por_target.setdefault(target, {}), definicion.get("variables") or {}
             )
@@ -288,20 +325,51 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
         recursos = copy.deepcopy(comunes)
         _fusionar(recursos, por_target.get(target, {}))
         variables = {**defaults, **variables_por_target.get(target, {})}
-        despliegues[target] = _Despliegue(recursos=recursos, variables=variables)
+        bundle = copy.deepcopy(bundle_comun)
+        _fusionar(bundle, bundle_por_target.get(target, {}))
+        despliegues[target] = _Despliegue(recursos=recursos, variables=variables, bundle=bundle)
     return despliegues
 
 
-def _resolver(valor: object, variables: dict[str, object]) -> object:
-    """Sustituye los `${var.x}` que se puedan resolver. Los demás se quedan como texto."""
+def _mapeo(valor: object) -> dict:
+    return valor if isinstance(valor, dict) else {}
+
+
+def _buscar(raiz: object, camino: list[str]) -> object:
+    for paso in camino:
+        if not isinstance(raiz, dict) or paso not in raiz:
+            return None
+        raiz = raiz[paso]
+    return raiz
+
+
+def _resolver(valor: object, despliegue: _Despliegue) -> object:
+    """Sustituye las referencias que se puedan resolver; las demás se quedan como texto.
+
+    Resuelve `${var.x}` (también con guion, anidadas y complejas por ruta: `${var.cfg.catalog}`),
+    `${bundle.x}` y `${resources.<tipo>.<clave>.<campo>}`. Se repite hasta que el texto deja de
+    cambiar, porque el valor de una variable puede llevar otra (`mf_${var.env}_silver`).
+    """
     if not isinstance(valor, str):
         return valor
+    contexto = {
+        "var": despliegue.variables,
+        "bundle": despliegue.bundle,
+        "resources": despliegue.recursos,
+    }
 
     def _valor(m: re.Match[str]) -> str:
-        resuelto = variables.get(m.group(1))
-        return m.group(0) if resuelto is None or isinstance(resuelto, dict) else str(resuelto)
+        resuelto = _buscar(contexto, m.group(1).split("."))
+        if resuelto is None or isinstance(resuelto, (dict, list)):
+            return m.group(0)
+        return str(resuelto)
 
-    return _VARIABLE.sub(_valor, valor)
+    for _ in range(10):
+        nuevo = _REFERENCIA.sub(_valor, valor)
+        if nuevo == valor:
+            break
+        valor = nuevo
+    return valor
 
 
 def _en(targets: list[str]) -> str:
@@ -322,7 +390,7 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
     targets = [t for t in ahora if t in antes]
 
     desaparecen: dict[tuple[str, str], list[str]] = {}
-    recrean: dict[tuple[str, str, object, object], list[str]] = {}
+    recrean: dict[tuple[str, str, str, object, object], list[str]] = {}
     for target in targets:
         viejo, nuevo = antes[target], ahora[target]
         for tipo, definiciones in viejo.recursos.items():
@@ -332,12 +400,12 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
             for clave in definiciones:
                 if clave not in actuales:
                     desaparecen.setdefault((tipo, clave), []).append(target)
-                elif tipo == "pipelines":
-                    for campo in CAMPOS_QUE_RECREAN:
-                        a = _resolver((definiciones[clave] or {}).get(campo), viejo.variables)
-                        b = _resolver((actuales[clave] or {}).get(campo), nuevo.variables)
+                else:
+                    for campo in CAMPOS_QUE_RECREAN_POR_TIPO.get(tipo, ()):
+                        a = _resolver(_mapeo(definiciones[clave]).get(campo), viejo)
+                        b = _resolver(_mapeo(actuales[clave]).get(campo), nuevo)
                         if a != b:
-                            recrean.setdefault((clave, campo, a, b), []).append(target)
+                            recrean.setdefault((tipo, clave, campo, a, b), []).append(target)
 
     for (tipo, clave), donde in sorted(desaparecen.items(), key=lambda x: _orden_de_tipo(x[0][0])):
         nombre = NOMBRE_DEL_TIPO.get(tipo, f"recurso {tipo}")
@@ -375,19 +443,33 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
                 ),
             )
 
-    for (clave, campo, a, b), donde in recrean.items():
-        reporte.add(
-            "DESTRUCTIVO",
-            f"El pipeline `{clave}` cambia `{campo}`{_en(donde)}",
-            f"`{a}` → `{b}`. Cambiar este campo obliga a RECREAR el pipeline, "
-            "y al recrearlo se borran sus materialized views y streaming tables.",
-            remedio=(
-                "Si el objetivo es mover tablas y no perderlas, considera "
-                "`ALTER STREAMING TABLE ... "
-                'SET TBLPROPERTIES("pipelines.pipelineId"=...)`. '
-                f"Ver {docs}."
-            ),
-        )
+    for (tipo, clave, campo, a, b), donde in recrean.items():
+        nombre = NOMBRE_DEL_TIPO.get(tipo, f"recurso {tipo}")
+        titulo = f"El {nombre} `{clave}` cambia `{campo}`{_en(donde)}"
+        if tipo == "pipelines":
+            reporte.add(
+                "DESTRUCTIVO",
+                titulo,
+                f"`{a}` → `{b}`. Cambiar este campo obliga a RECREAR el pipeline, "
+                "y al recrearlo se borran sus materialized views y streaming tables.",
+                remedio=(
+                    "Si el objetivo es mover tablas y no perderlas, considera "
+                    "`ALTER STREAMING TABLE ... "
+                    'SET TBLPROPERTIES("pipelines.pipelineId"=...)`. '
+                    f"Ver {docs}."
+                ),
+            )
+        else:
+            reporte.add(
+                "DESTRUCTIVO",
+                titulo,
+                f"`{a}` → `{b}`. Este campo dice dónde vive el {nombre}: cambiarlo puede obligar "
+                f"a RECREARLO. {CONSECUENCIA_DE_BORRAR.get(tipo, '')}".rstrip(),
+                remedio=(
+                    f"Si es lo que quieres, etiqueta el PR con `{ETIQUETA_DESTRUCCION}`. "
+                    f"Ver {docs}."
+                ),
+            )
 
 
 # --------------------------------------------------------------------------------------------

@@ -242,13 +242,15 @@ def test_quitar_un_dashboard_declarado_en_un_target_es_destructivo(bundle, monke
     assert "acepta-destruccion" in salida.err
 
 
-def test_la_etiqueta_desbloquea_el_retiro_de_un_dashboard(bundle, monkeypatch):
+def test_la_etiqueta_desbloquea_el_retiro_de_un_dashboard(bundle, monkeypatch, capsys):
     bundle.escribir("resources/dashboard_practica.yml", DASHBOARD_SOLO_DEV)
     bundle.commit("agregar dashboard")
     bundle.borrar("resources/dashboard_practica.yml")
     bundle.commit("quitar dashboard")
 
     assert correr(bundle, "--labels", "acepta-destruccion", monkeypatch=monkeypatch) == 0
+    # Sin esto la prueba pasaría también si la detección no existiera.
+    assert "El dashboard `practica` desaparece" in capsys.readouterr().out
 
 
 def test_quitar_un_pipeline_declarado_solo_en_un_target_es_destructivo(
@@ -377,3 +379,144 @@ def test_un_cambio_inocuo_con_targets_no_reporta_nada(bundle, monkeypatch, capsy
 
     assert correr(bundle, monkeypatch=monkeypatch) == 0
     assert "✅" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------------------------
+# Las formas de declarar que encontró la revisión independiente del 04/12/2026. Cada una salía en
+# verde quitando un recurso.
+# --------------------------------------------------------------------------------------------
+
+DASHBOARD_TOP = "resources:\n  dashboards:\n    tablero:\n      display_name: x\n"
+
+
+def _quitar(repo: RepoFalso, ruta: str, contenido: str = DASHBOARD_TOP) -> None:
+    repo.escribir(ruta, contenido)
+    repo.commit("agregar")
+    repo.borrar(ruta)
+    repo.commit("quitar")
+
+
+def test_un_include_con_punto_barra_se_lee(repo, monkeypatch, capsys):
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\ninclude:\n  - ./resources/*.yml\n")
+    repo.commit("include con ./")
+    _quitar(repo, "resources/d.yml")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`tablero` desaparece" in capsys.readouterr().out
+
+
+def test_un_archivo_con_nombre_no_ascii_se_lee(bundle, monkeypatch, capsys):
+    _quitar(bundle, "resources/tablero_práctica.yml")
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    assert "`tablero` desaparece" in capsys.readouterr().out
+
+
+def test_databricks_yaml_tambien_es_la_raiz_del_bundle(repo, monkeypatch, capsys):
+    repo.escribir(
+        "databricks.yaml",
+        "bundle:\n  name: demo\ntargets:\n  prod:\n    resources:\n      dashboards:\n"
+        "        solo_prod:\n          display_name: x\n",
+    )
+    repo.commit("raíz .yaml")
+    repo.escribir("databricks.yaml", "bundle:\n  name: demo\ntargets:\n  prod: {}\n")
+    repo.commit("quitar")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`solo_prod` desaparece en prod" in capsys.readouterr().out
+
+
+def test_doble_asterisco_es_un_solo_nivel_como_en_el_cli(repo, monkeypatch, capsys):
+    """El CLI (1.11) trata `**` como `*`: `resources/**/*.yml` no lee `resources/a.yml`."""
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\ninclude:\n  - resources/**/*.yml\n")
+    repo.commit("include con **")
+    _quitar(repo, "resources/d.yml")
+    assert correr(repo, monkeypatch=monkeypatch) == 0
+    assert "desaparece" not in capsys.readouterr().out
+
+
+def test_sin_include_el_cli_no_lee_resources(repo, monkeypatch, capsys):
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n")
+    repo.commit("bundle sin include")
+    _quitar(repo, "resources/d.yml")
+    assert correr(repo, monkeypatch=monkeypatch) == 0
+    assert "desaparece" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("variables_antes", "variables_despues", "campo"),
+    [
+        # Anidada: el valor de qa se arma con otra variable.
+        (
+            "  env:\n    default: dev\n  cat:\n    default: mf_${var.env}_silver\n",
+            "  env:\n    default: dev2\n  cat:\n    default: mf_${var.env}_silver\n",
+            "${var.cat}",
+        ),
+        # Con guion en el nombre.
+        ("  cat-x:\n    default: a\n", "  cat-x:\n    default: b\n", "${var.cat-x}"),
+        # Compleja, leída por ruta.
+        (
+            "  cfg:\n    type: complex\n    default:\n      catalog: a\n",
+            "  cfg:\n    type: complex\n    default:\n      catalog: b\n",
+            "${var.cfg.catalog}",
+        ),
+    ],
+)
+def test_una_variable_que_cambia_de_valor_por_cualquier_camino_recrea(
+    repo, monkeypatch, capsys, variables_antes, variables_despues, campo
+):
+    plantilla = (
+        "bundle:\n  name: demo\ninclude:\n  - resources/*.yml\nvariables:\nVARIABLES"
+        "resources:\n  pipelines:\n    p:\n      catalog: " + campo + "\n      schema: s\n"
+    )
+    repo.escribir("databricks.yml", plantilla.replace("VARIABLES", variables_antes))
+    repo.commit("antes")
+    repo.escribir("databricks.yml", plantilla.replace("VARIABLES", variables_despues))
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "cambia `catalog`" in capsys.readouterr().out
+
+
+def test_el_nombre_del_bundle_y_las_referencias_a_recursos_se_resuelven(
+    repo, monkeypatch, capsys
+):
+    plantilla = (
+        "bundle:\n  name: {nombre}\nresources:\n  schemas:\n    sch:\n      name: {esquema}\n"
+        "      catalog_name: c\n  pipelines:\n    p:\n      catalog: ${{bundle.name}}\n"
+        "      schema: ${{resources.schemas.sch.name}}\n"
+    )
+    repo.escribir("databricks.yml", plantilla.format(nombre="a", esquema="s1"))
+    repo.commit("antes")
+    repo.escribir("databricks.yml", plantilla.format(nombre="b", esquema="s2"))
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr().out
+    assert "`a` → `b`" in salida
+    assert "`s1` → `s2`" in salida
+
+
+@pytest.mark.parametrize("roto_en", ["base", "cambio"])
+def test_un_yaml_roto_no_degrada_a_sin_hallazgos(bundle, monkeypatch, capsys, roto_en):
+    """«No pude leer el bundle» es un error, no un visto bueno."""
+    if roto_en == "base":
+        bundle.escribir("resources/d.yml", DASHBOARD_TOP + "  : [roto\n")
+        bundle.commit("yaml roto en la base")
+        bundle.borrar("resources/d.yml")
+    else:
+        bundle.escribir("resources/d.yml", DASHBOARD_TOP)
+        bundle.commit("dashboard")
+        bundle.escribir("resources/d.yml", "resources: [roto\n")
+    bundle.commit("cambio")
+    assert correr(bundle, monkeypatch=monkeypatch) == 2
+    assert "resources/d.yml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("tipo", "campo"),
+    [("volumes", "catalog_name"), ("volumes", "schema_name"), ("schemas", "catalog_name")],
+)
+def test_cambiar_un_campo_que_recrea_un_volumen_o_esquema(bundle, monkeypatch, capsys, tipo, campo):
+    plantilla = f"resources:\n  {tipo}:\n    v:\n      name: v\n      {campo}: {{valor}}\n"
+    bundle.escribir("resources/v.yml", plantilla.format(valor="a"))
+    bundle.commit("antes")
+    bundle.escribir("resources/v.yml", plantilla.format(valor="b"))
+    bundle.commit("después")
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    assert f"cambia `{campo}`" in capsys.readouterr().out
