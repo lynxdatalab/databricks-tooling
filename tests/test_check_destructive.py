@@ -864,8 +864,13 @@ def test_con_dos_raices_en_la_base_se_compara_contra_las_dos(repo, monkeypatch, 
         ("{default: null}", "{default: null}", "n1", True),
         # Su gemela: pasar de `n:` a `{default: null}` no cambia nada.
         ("", "{default: null}", "n0", False),
+        # `{lookup: null}` también conserva el default.
+        ("{lookup: null}", "{lookup: null}", "n1", True),
+        # Con `default` y `lookup` a la vez, el CLI toma el dict entero como valor: no se
+        # resuelve, y no es el default.
+        ("{default: null, lookup: null}", "{default: null, lookup: null}", "n1", False),
     ],
-    ids=["default-null", "vacio-a-default-null"],
+    ids=["default-null", "vacio-a-default-null", "lookup-null", "default-y-lookup"],
 )
 def test_un_override_con_default_null_conserva_el_default(
     repo, monkeypatch, capsys, override_antes, override_despues, default_despues, recrea
@@ -886,3 +891,82 @@ def test_un_override_con_default_null_conserva_el_default(
     repo.commit("después")
     assert correr(repo, monkeypatch=monkeypatch) == (1 if recrea else 0)
     assert ("RECREAR" in capsys.readouterr().out) is recrea
+
+
+# --------------------------------------------------------------------------------------------
+# Sexta revisión independiente del 04/12/2026.
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raiz_con_q", ["databricks.yml", "bundle.yml"])
+def test_con_dos_raices_en_la_base_cualquiera_puede_tener_lo_que_desaparece(
+    repo, monkeypatch, capsys, raiz_con_q
+):
+    """Espejo: lo que desaparece puede estar en la primera raíz o en la segunda."""
+    con_q = "bundle:\n  name: t\nresources:\n  pipelines:\n    p: {}\n    q: {}\n"
+    sin_q = "bundle:\n  name: t\nresources:\n  pipelines:\n    p: {}\n"
+    otra = "bundle.yml" if raiz_con_q == "databricks.yml" else "databricks.yml"
+    repo.escribir(raiz_con_q, con_q)
+    repo.escribir(otra, sin_q)
+    repo.commit("dos raíces")
+    repo.escribir(otra, sin_q)
+    repo.borrar(raiz_con_q)
+    repo.commit("queda la otra")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`q` desaparece" in capsys.readouterr().out
+
+
+def test_lo_que_desaparece_de_las_dos_raices_se_reporta_una_vez(repo, monkeypatch, capsys):
+    raiz = (
+        "bundle:\n  name: t\ntargets:\n  dev: {}\nresources:\n  pipelines:\n    p: {}\n    q: {}\n"
+    )
+    repo.escribir("databricks.yml", raiz)
+    repo.escribir("bundle.yml", raiz)
+    repo.commit("dos raíces iguales")
+    repo.escribir("databricks.yml", raiz.replace("    q: {}\n", ""))
+    repo.borrar("bundle.yml")
+    repo.commit("quitar q y la raíz sobrante")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr().out
+    assert salida.count("`q` desaparece") == 1
+    assert "dev, dev" not in salida
+
+
+@pytest.mark.parametrize(
+    "sobrante", ["a: [\n", "include:\n  - 'r/[a'\n", "targets:\n  - dev\n", "- x\n"]
+)
+def test_una_raiz_sobrante_rota_en_la_base_no_bloquea_el_pr_que_la_quita(
+    repo, monkeypatch, capsys, sobrante
+):
+    """El CLI no puede leerla, así que nunca se desplegó: se compara contra la otra."""
+    raiz = "bundle:\n  name: t\nresources:\n  pipelines:\n    p: {}\n    q: {}\n"
+    repo.escribir("databricks.yml", raiz)
+    repo.escribir("bundle.yml", sobrante)
+    repo.commit("raíz sobrante rota")
+    repo.escribir("databricks.yml", raiz.replace("    q: {}\n", ""))
+    repo.borrar("bundle.yml")
+    repo.commit("quitar la sobrante y q")
+    # Gemela en la misma prueba: lo que desaparece de la raíz legible se sigue viendo.
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`q` desaparece" in capsys.readouterr().out
+
+
+def test_un_campo_con_dict_o_lista_se_compara_sin_tronar(repo, monkeypatch, capsys):
+    plantilla = "bundle:\n  name: t\nresources:\n  pipelines:\n    p:\n      catalog: VALOR\n"
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "{x: 1}"))
+    repo.commit("antes")
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "[b]"))
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "cambia `catalog`" in capsys.readouterr().out
+
+
+def test_la_nota_de_valores_acortados_no_sale_sin_acortar(repo, monkeypatch, capsys):
+    """`1` contra `'1'` se imprimen igual sin acortarse: no hay nada que esté oculto."""
+    plantilla = "bundle:\n  name: t\nresources:\n  pipelines:\n    p:\n      catalog: VALOR\n"
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "1"))
+    repo.commit("antes")
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "'1'"))
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "difieren después" not in capsys.readouterr().out

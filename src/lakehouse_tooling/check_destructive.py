@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import posixpath
 import re
 import subprocess
@@ -429,11 +430,11 @@ _SIN_OVERRIDE = object()
 def _valor_de_override(spec: object) -> object:
     """El valor de una variable en `targets.<t>.variables`.
 
-    Un dict es la forma larga (`{default: x}`, `{lookup: …}`) sólo si trae `default` o `lookup` y
-    nada fuera de esas claves; si no, es el valor mismo de una variable compleja. Así lo lee el
-    CLI (1.11): `cfg: {catalog: b}` y `cfg: {default: foo, catalog: b}` reemplazan el valor entero.
-    Un override vacío (`n:`) o con `default: null` y sin `lookup` no cambia nada: el CLI conserva
-    el default de la variable.
+    Un dict es la forma larga (`{default: x}`, `{lookup: …}`) sólo si trae `default` o `lookup`
+    —no los dos— y nada fuera de esas claves; si no, es el valor mismo de una variable compleja.
+    Así lo lee el CLI (1.11): `cfg: {catalog: b}`, `cfg: {default: foo, catalog: b}` y
+    `n: {default: x, lookup: …}` reemplazan el valor entero. Un override vacío (`n:`),
+    `{default: null}` o `{lookup: null}` no cambia nada: el CLI conserva el default.
     """
     if spec is None:
         return _SIN_OVERRIDE
@@ -442,8 +443,14 @@ def _valor_de_override(spec: object) -> object:
         and ("default" in spec or "lookup" in spec)
         and set(spec) <= _CLAVES_DE_VARIABLE
     ):
-        if spec.get("default") is None and "lookup" not in spec:
+        sin_default = spec.get("default") is None
+        sin_lookup = spec.get("lookup") is None
+        # `{default: null}` y `{lookup: null}` conservan el default; con las dos claves a la vez,
+        # el CLI (1.11) toma el dict entero como valor.
+        if sin_default and sin_lookup and not ("default" in spec and "lookup" in spec):
             return _SIN_OVERRIDE
+        if "default" in spec and "lookup" in spec:
+            return spec
         return spec.get("default")
     return spec
 
@@ -518,7 +525,12 @@ def _corto(valor: object, largo: int = 120) -> str:
 def _cambio(a: object, b: object) -> str:
     """`a` → `b`, acotados. Si al acortarlos se ven iguales, se dice que no lo son."""
     corto_a, corto_b = _corto(a), _corto(b)
-    nota = " (los valores difieren después de lo que se muestra)" if corto_a == corto_b else ""
+    acortado = corto_a != str(a) or corto_b != str(b)
+    nota = (
+        " (los valores difieren después de lo que se muestra)"
+        if acortado and corto_a == corto_b
+        else ""
+    )
     return f"`{corto_a}` → `{corto_b}`{nota}"
 
 
@@ -532,6 +544,14 @@ def _orden_de_tipo(tipo: str) -> tuple[int, str]:
     return (0 if tipo == "pipelines" else 2 if tipo in TIPOS_SIN_DATOS else 1, tipo)
 
 
+def _congelar(valor: object) -> object:
+    """Un valor que sirva de llave: un dict o una lista (`catalog: {x: 1}`) se compara por su
+    JSON. Sin esto, `recrean` tronaba con `unhashable type`."""
+    if isinstance(valor, (dict, list)):
+        return json.dumps(valor, sort_keys=True, default=str)
+    return valor
+
+
 def _anotar(destino: dict, clave: tuple, target: str) -> None:
     donde = destino.setdefault(clave, [])
     if target not in donde:
@@ -542,8 +562,20 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
     raices_ahora = _raices(raiz, None)
     ahora = _despliegues(raiz, None, raices_ahora[0] if raices_ahora else None)
     # Con dos raíces en la base, cualquiera pudo ser la del último deploy: se compara contra
-    # las dos, y basta con que una difiera.
-    antes_posibles = [_despliegues(raiz, base, r) for r in _raices(raiz, base) or [None]]
+    # las dos, y basta con que una difiera. Una que no se puede leer (YAML roto, glob inválido)
+    # nunca se desplegó, porque el CLI tampoco la lee: se salta, para no bloquear el PR que la
+    # quita. Si no se puede leer ninguna, es un error.
+    raices_antes = _raices(raiz, base) or [None]
+    antes_posibles, errores = [], []
+    for raiz_antes in raices_antes:
+        try:
+            antes_posibles.append(_despliegues(raiz, base, raiz_antes))
+        except ErrorDeProyecto as exc:
+            if len(raices_antes) == 1:
+                raise
+            errores.append(exc)
+    if not antes_posibles:
+        raise errores[0]
 
     desaparecen: dict[tuple[str, str], list[str]] = {}
     recrean: dict[tuple[str, str, str, object, object], list[str]] = {}
@@ -561,8 +593,8 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
                         _anotar(desaparecen, (tipo, clave), target)
                         continue
                     for campo in CAMPOS_QUE_RECREAN_POR_TIPO.get(tipo, ()):
-                        a = _resolver(_mapeo(definiciones[clave]).get(campo), viejo)
-                        b = _resolver(_mapeo(actuales[clave]).get(campo), nuevo)
+                        a = _congelar(_resolver(_mapeo(definiciones[clave]).get(campo), viejo))
+                        b = _congelar(_resolver(_mapeo(actuales[clave]).get(campo), nuevo))
                         if _comparable(campo, a) != _comparable(campo, b):
                             _anotar(recrean, (tipo, clave, campo, a, b), target)
 
