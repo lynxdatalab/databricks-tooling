@@ -330,22 +330,24 @@ def _fusionar(destino: dict, origen: dict) -> None:
             destino[clave] = copy.deepcopy(valor)
 
 
-def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
-    """{target: lo que despliega} según el bundle de una revisión."""
-    archivo_raiz, principal = None, {}
-    for candidato in ARCHIVOS_RAIZ:
-        texto = _leer(raiz, base, candidato)
-        if texto is None:
-            continue
-        if archivo_raiz is not None:
-            # El CLI falla con «multiple bundle root configuration files found». Sólo se rechaza
-            # en el cambio: en la base, bloquearía justo el PR que quita la raíz sobrante.
-            if base is None:
-                raise ErrorDeProyecto(
-                    f"Hay dos raíces de bundle en el cambio: {archivo_raiz} y {candidato}."
-                )
-            continue
-        archivo_raiz, principal = candidato, _cargar_yaml(texto, candidato, base)
+def _raices(raiz: Path, base: str | None) -> list[str]:
+    """Las raíces de bundle que hay en una revisión. Con más de una, el CLI falla con «multiple
+    bundle root configuration files found»: en el cambio es un error; en la base, no se sabe con
+    cuál se desplegó la última vez, y se compara contra cada una (`revisar_recursos`)."""
+    raices = [c for c in ARCHIVOS_RAIZ if _leer(raiz, base, c) is not None]
+    if base is None and len(raices) > 1:
+        raise ErrorDeProyecto(f"Hay dos raíces de bundle en el cambio: {' y '.join(raices)}.")
+    return raices
+
+
+def _despliegues(
+    raiz: Path, base: str | None, archivo_raiz: str | None = None
+) -> dict[str, _Despliegue]:
+    """{target: lo que despliega} según el bundle de una revisión, leído desde `archivo_raiz`
+    (o desde ninguna raíz, si la revisión no tiene)."""
+    principal: dict = {}
+    if archivo_raiz is not None:
+        principal = _cargar_yaml(_leer(raiz, base, archivo_raiz), archivo_raiz, base)
     if archivo_raiz is None:
         patrones = INCLUDE_POR_DEFECTO
     else:
@@ -373,14 +375,10 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
             definicion = definicion if isinstance(definicion, dict) else {}
             _fusionar(por_target.setdefault(target, {}), _mapeo(definicion.get("resources")))
             _fusionar(bundle_por_target.setdefault(target, {}), _mapeo(definicion.get("bundle")))
-            variables_por_target.setdefault(target, {}).update(
-                {
-                    nombre: _valor_de_override(spec)
-                    for nombre, spec in _mapeo(definicion.get("variables")).items()
-                    # Un override vacío (`n:`) conserva el default, como en el CLI.
-                    if spec is not None
-                }
-            )
+            for nombre, spec in _mapeo(definicion.get("variables")).items():
+                valor = _valor_de_override(spec)
+                if valor is not _SIN_OVERRIDE:
+                    variables_por_target.setdefault(target, {})[nombre] = valor
 
     despliegues = {}
     for target in por_target or [SIN_TARGETS]:
@@ -424,6 +422,9 @@ def _valor_de_variable(spec: object) -> object:
 #: Las claves con que se escribe una variable en su forma larga.
 _CLAVES_DE_VARIABLE = frozenset({"default", "lookup", "description", "type"})
 
+#: Un override que no cambia nada: el target conserva el default de la variable.
+_SIN_OVERRIDE = object()
+
 
 def _valor_de_override(spec: object) -> object:
     """El valor de una variable en `targets.<t>.variables`.
@@ -431,12 +432,18 @@ def _valor_de_override(spec: object) -> object:
     Un dict es la forma larga (`{default: x}`, `{lookup: …}`) sólo si trae `default` o `lookup` y
     nada fuera de esas claves; si no, es el valor mismo de una variable compleja. Así lo lee el
     CLI (1.11): `cfg: {catalog: b}` y `cfg: {default: foo, catalog: b}` reemplazan el valor entero.
+    Un override vacío (`n:`) o con `default: null` y sin `lookup` no cambia nada: el CLI conserva
+    el default de la variable.
     """
+    if spec is None:
+        return _SIN_OVERRIDE
     if (
         isinstance(spec, dict)
         and ("default" in spec or "lookup" in spec)
         and set(spec) <= _CLAVES_DE_VARIABLE
     ):
+        if spec.get("default") is None and "lookup" not in spec:
+            return _SIN_OVERRIDE
         return spec.get("default")
     return spec
 
@@ -508,6 +515,13 @@ def _corto(valor: object, largo: int = 120) -> str:
     return texto if len(texto) <= largo else f"{texto[: largo - 1]}…"
 
 
+def _cambio(a: object, b: object) -> str:
+    """`a` → `b`, acotados. Si al acortarlos se ven iguales, se dice que no lo son."""
+    corto_a, corto_b = _corto(a), _corto(b)
+    nota = " (los valores difieren después de lo que se muestra)" if corto_a == corto_b else ""
+    return f"`{corto_a}` → `{corto_b}`{nota}"
+
+
 def _en(targets: list[str]) -> str:
     """` en dev, qa`, o nada si el bundle no declara targets."""
     nombres = [t for t in targets if t != SIN_TARGETS]
@@ -518,30 +532,39 @@ def _orden_de_tipo(tipo: str) -> tuple[int, str]:
     return (0 if tipo == "pipelines" else 2 if tipo in TIPOS_SIN_DATOS else 1, tipo)
 
 
+def _anotar(destino: dict, clave: tuple, target: str) -> None:
+    donde = destino.setdefault(clave, [])
+    if target not in donde:
+        donde.append(target)
+
+
 def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None:
-    antes = _despliegues(raiz, base)
-    ahora = _despliegues(raiz, None)
-    # Un target que aparece o desaparece entero no borra nada al desplegar: nadie despliega a un
-    # target que no existe. Se comparan los que existen en las dos revisiones.
-    targets = [t for t in ahora if t in antes]
+    raices_ahora = _raices(raiz, None)
+    ahora = _despliegues(raiz, None, raices_ahora[0] if raices_ahora else None)
+    # Con dos raíces en la base, cualquiera pudo ser la del último deploy: se compara contra
+    # las dos, y basta con que una difiera.
+    antes_posibles = [_despliegues(raiz, base, r) for r in _raices(raiz, base) or [None]]
 
     desaparecen: dict[tuple[str, str], list[str]] = {}
     recrean: dict[tuple[str, str, str, object, object], list[str]] = {}
-    for target in targets:
-        viejo, nuevo = antes[target], ahora[target]
-        for tipo, definiciones in viejo.recursos.items():
-            if not isinstance(definiciones, dict):
-                continue
-            actuales = nuevo.recursos.get(tipo) or {}
-            for clave in definiciones:
-                if clave not in actuales:
-                    desaparecen.setdefault((tipo, clave), []).append(target)
-                else:
+    for antes in antes_posibles:
+        # Un target que aparece o desaparece entero no borra nada al desplegar: nadie despliega
+        # a un target que no existe. Se comparan los que existen en las dos revisiones.
+        for target in [t for t in ahora if t in antes]:
+            viejo, nuevo = antes[target], ahora[target]
+            for tipo, definiciones in viejo.recursos.items():
+                if not isinstance(definiciones, dict):
+                    continue
+                actuales = nuevo.recursos.get(tipo) or {}
+                for clave in definiciones:
+                    if clave not in actuales:
+                        _anotar(desaparecen, (tipo, clave), target)
+                        continue
                     for campo in CAMPOS_QUE_RECREAN_POR_TIPO.get(tipo, ()):
                         a = _resolver(_mapeo(definiciones[clave]).get(campo), viejo)
                         b = _resolver(_mapeo(actuales[clave]).get(campo), nuevo)
                         if _comparable(campo, a) != _comparable(campo, b):
-                            recrean.setdefault((tipo, clave, campo, a, b), []).append(target)
+                            _anotar(recrean, (tipo, clave, campo, a, b), target)
 
     for (tipo, clave), donde in sorted(desaparecen.items(), key=lambda x: _orden_de_tipo(x[0][0])):
         nombre = NOMBRE_DEL_TIPO.get(tipo, f"recurso {tipo}")
@@ -586,7 +609,7 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
             reporte.add(
                 "DESTRUCTIVO",
                 titulo,
-                f"`{_corto(a)}` → `{_corto(b)}`. Cambiar este campo obliga a RECREAR el pipeline, "
+                f"{_cambio(a, b)}. Cambiar este campo obliga a RECREAR el pipeline, "
                 "y al recrearlo se borran sus materialized views y streaming tables.",
                 remedio=(
                     "Si el objetivo es mover tablas y no perderlas, considera "
@@ -599,7 +622,7 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
             reporte.add(
                 "DESTRUCTIVO",
                 titulo,
-                f"`{_corto(a)}` → `{_corto(b)}`. Este campo dice dónde vive el {nombre}: "
+                f"{_cambio(a, b)}. Este campo dice dónde vive el {nombre}: "
                 "cambiarlo puede obligar "
                 f"a RECREARLO. {CONSECUENCIA_DE_BORRAR.get(tipo, '')}".rstrip(),
                 remedio=(

@@ -633,9 +633,10 @@ def test_lo_que_no_recrea_no_se_reporta(repo, monkeypatch, capsys, antes, despue
 
 
 def test_un_ciclo_de_variables_no_agota_la_memoria(repo, monkeypatch, capsys):
-    """Con 8 referencias por vuelta, diez vueltas serían ~8 GB de texto."""
+    """Un ciclo no impide comparar lo demás. Con 4 referencias, sin tope, son ~8 MB: la prueba
+    acotada del tope es `test_el_tope_acota_un_ciclo_de_variables`."""
     plantilla = (
-        'bundle:\n  name: demo\nvariables:\n  a:\n    default: "' + "${var.a}" * 8 + '"\n'
+        'bundle:\n  name: demo\nvariables:\n  a:\n    default: "' + "${var.a}" * 4 + '"\n'
         "resources:\n  pipelines:\n    p:\n      catalog: ${var.a}\n      schema: {schema}\n"
     )
     repo.escribir("databricks.yml", plantilla.replace("{schema}", "s"))
@@ -794,7 +795,13 @@ def test_overrides_y_ubicaciones_como_los_lee_el_cli(
 
 @pytest.mark.parametrize(
     ("patron", "lo_lee"),
-    [("resources/[z-a].yml", False), ("resources/[z-ad].yml", True)],
+    [
+        ("resources/[z-a].yml", False),
+        ("resources/[z-ad].yml", True),
+        # Negada y vacía: casa con cualquier carácter salvo `/`.
+        ("resources/[^z-a].yml", True),
+        ("resources[^z-a]d.yml", False),
+    ],
 )
 def test_un_rango_invertido_no_casa_con_nada_y_no_truena(repo, monkeypatch, capsys, patron, lo_lee):
     """Go acepta `[z-a]` y no casa con nada; antes, aquí, `re.error`."""
@@ -825,13 +832,57 @@ def test_el_tope_acota_un_ciclo_de_variables():
 
 def test_un_valor_enorme_no_infla_el_reporte(repo, monkeypatch, capsys):
     """El resumen de un job de GitHub acepta hasta 1 MiB."""
-    plantilla = (
-        'bundle:\n  name: demo\nvariables:\n  a:\n    default: "VALOR"\n'
-        "resources:\n  pipelines:\n    p:\n      catalog: ${var.a}\n"
-    )
-    repo.escribir("databricks.yml", plantilla.replace("VALOR", "x" + "${var.a}" * 1000))
+    plantilla = "bundle:\n  name: demo\nresources:\n  pipelines:\n    p:\n      catalog: VALOR\n"
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "a" * 200_000))
     repo.commit("antes")
-    repo.escribir("databricks.yml", plantilla.replace("VALOR", "y" + "${var.a}" * 1000))
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "a" * 199_999 + "b"))
     repo.commit("después")
     assert correr(repo, monkeypatch=monkeypatch) == 1
-    assert len(capsys.readouterr().out) < 20_000
+    salida = capsys.readouterr().out
+    assert len(salida) < 20_000
+    # Se ven iguales al acortarlos, y el reporte dice que no lo son.
+    assert "difieren después de lo que se muestra" in salida
+
+
+def test_con_dos_raices_en_la_base_se_compara_contra_las_dos(repo, monkeypatch, capsys):
+    """No se sabe con cuál se desplegó la última vez: basta con que una difiera."""
+    repo.escribir("databricks.yml", "bundle:\n  name: t\nresources:\n  pipelines:\n    p: {}\n")
+    repo.escribir(
+        "bundle.yml", "bundle:\n  name: t\nresources:\n  pipelines:\n    p: {}\n    q: {}\n"
+    )
+    repo.commit("dos raíces")
+    repo.borrar("bundle.yml")
+    repo.commit("quitar una")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`q` desaparece" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("override_antes", "override_despues", "default_despues", "recrea"),
+    [
+        # `{default: null}` conserva el default: si el default cambia, el catálogo cambia.
+        ("{default: null}", "{default: null}", "n1", True),
+        # Su gemela: pasar de `n:` a `{default: null}` no cambia nada.
+        ("", "{default: null}", "n0", False),
+    ],
+    ids=["default-null", "vacio-a-default-null"],
+)
+def test_un_override_con_default_null_conserva_el_default(
+    repo, monkeypatch, capsys, override_antes, override_despues, default_despues, recrea
+):
+    plantilla = (
+        "bundle:\n  name: demo\nvariables:\n  n:\n    default: DEFAULT\n"
+        "targets:\n  dev:\n    variables:\n      n: OVERRIDE\n"
+        "resources:\n  pipelines:\n    p:\n      catalog: ${var.n}\n"
+    )
+    repo.escribir(
+        "databricks.yml", plantilla.replace("DEFAULT", "n0").replace("OVERRIDE", override_antes)
+    )
+    repo.commit("antes")
+    repo.escribir(
+        "databricks.yml",
+        plantilla.replace("DEFAULT", default_despues).replace("OVERRIDE", override_despues),
+    )
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == (1 if recrea else 0)
+    assert ("RECREAR" in capsys.readouterr().out) is recrea
