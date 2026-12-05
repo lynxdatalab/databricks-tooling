@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import posixpath
 import re
 import subprocess
 import sys
@@ -108,13 +109,6 @@ def _leer_en_base(raiz: Path, base: str, ruta: str) -> str | None:
     return salida if codigo == 0 else None
 
 
-def _listar_en_base(raiz: Path, base: str, directorio: str) -> list[str]:
-    codigo, salida = _git(raiz, "ls-tree", "--name-only", f"{base}:{directorio}")
-    if codigo != 0:
-        return []
-    return [ln.strip() for ln in salida.splitlines() if ln.strip()]
-
-
 def _verificar_base(raiz: Path, base: str) -> str | None:
     """Devuelve un mensaje de error si la revisión base no es alcanzable.
 
@@ -141,8 +135,8 @@ def _verificar_base(raiz: Path, base: str) -> str | None:
 # falló con «the deployment requires destructive actions».
 # --------------------------------------------------------------------------------------------
 
-#: La raíz del bundle: el CLI acepta las dos extensiones.
-ARCHIVOS_RAIZ = ("databricks.yml", "databricks.yaml")
+#: La raíz del bundle, en el orden en que la busca el CLI (1.11 lee las cuatro).
+ARCHIVOS_RAIZ = ("databricks.yml", "databricks.yaml", "bundle.yml", "bundle.yaml")
 
 #: Lo que se lee cuando una revisión NO tiene raíz de bundle (repos de prueba, proyectos a medio
 #: armar). Con raíz y sin `include`, el CLI no lee nada más, y aquí tampoco.
@@ -189,18 +183,21 @@ CONSECUENCIA_DE_BORRAR = {
     "schemas": "El deploy borra el esquema, y con él lo que contiene.",
 }
 
-#: Campos que, al cambiar, obligan (pipelines) o pueden obligar (los demás) a recrear el recurso.
-#: Para volúmenes y esquemas no se verificó campo por campo qué recrea y qué se actualiza en sitio:
-#: van los que definen dónde vive el objeto, del lado visible.
+#: Campos que, al cambiar, obligan a recrear el recurso. Los de volúmenes y esquemas salen de la
+#: configuración de ciclo de vida que trae el CLI 1.11 (motor `direct`): ahí el `name` de un
+#: volumen se renombra en sitio, y el de un esquema no.
 CAMPOS_QUE_RECREAN_POR_TIPO = {
     "pipelines": CAMPOS_QUE_RECREAN,
-    "volumes": ("catalog_name", "schema_name", "name", "volume_type", "storage_location"),
+    "volumes": ("catalog_name", "schema_name", "volume_type", "storage_location"),
     "schemas": ("catalog_name", "name", "storage_root"),
 }
 
 #: Una referencia `${a.b.c}` con la gramática de nombres del CLI (admite `-` y `_` intermedios).
 _SEGMENTO = r"[a-zA-Z]+(?:[-_]*[a-zA-Z0-9]+)*"
 _REFERENCIA = re.compile(r"\$\{(" + _SEGMENTO + r"(?:\." + _SEGMENTO + r")*)\}")
+
+#: Largo a partir del cual se deja de resolver un valor (ver `_resolver`).
+_TOPE_DE_TEXTO = 10_000
 
 
 @dataclass
@@ -256,19 +253,32 @@ def _patron_a_regex(patron: str) -> re.Pattern[str]:
 
     `*` no cruza carpetas, y `**` tampoco: el CLI (1.11) usa el glob de Go, donde `**` vale lo
     mismo que `*` (con `resources/**/*.yml` leyó `resources/sub/b.yml`, no `resources/a.yml` ni
-    `resources/sub/deep/c.yml`). Un `./` al principio se ignora, como lo ignora el CLI. No es
-    `fnmatch`, cuyo `*` también casa con `/`.
+    `resources/sub/deep/c.yml`). La ruta se limpia antes, como la limpia el CLI (`./`, `/./`, `//`
+    y `..`), y se aceptan las clases `[a-z]` y `[^b]` y el escape `\\`. No es `fnmatch`, cuyo `*`
+    también casa con `/`.
     """
-    while patron.startswith("./"):
-        patron = patron[2:]
-    partes = []
-    for caracter in patron:
+    patron = posixpath.normpath(patron)
+    partes, i = [], 0
+    while i < len(patron):
+        caracter = patron[i]
         if caracter == "*":
             partes.append("[^/]*")
         elif caracter == "?":
             partes.append("[^/]")
+        elif caracter == "\\" and i + 1 < len(patron):
+            i += 1
+            partes.append(re.escape(patron[i]))
+        elif caracter == "[" and (fin := patron.find("]", i + 2)) != -1:
+            clase = patron[i + 1 : fin]
+            negada = clase.startswith("^")
+            cuerpo = clase[1:] if negada else clase
+            cuerpo = "".join(c if c == "-" else re.escape(c) for c in cuerpo.replace("\\", ""))
+            # El glob de Go compara carpeta por carpeta: una clase nunca casa con `/`.
+            partes.append(f"[^/{cuerpo}]" if negada else f"(?!/)[{cuerpo}]")
+            i = fin
         else:
             partes.append(re.escape(caracter))
+        i += 1
     return re.compile(re.sub(r"(?:\[\^/\]\*)+", "[^/]*", "".join(partes)) + r"\Z")
 
 
@@ -307,17 +317,20 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
     variables_por_target: dict[str, dict] = {}
     bundle_comun: dict = {}
     bundle_por_target: dict[str, dict] = {}
-    for doc in documentos:
+    for ruta, doc in zip([archivo_raiz or "", *incluidos], documentos, strict=True):
         _fusionar(comunes, _mapeo(doc.get("resources")))
         _fusionar(bundle_comun, _mapeo(doc.get("bundle")))
-        for nombre, spec in (doc.get("variables") or {}).items():
-            defaults[nombre] = spec.get("default") if isinstance(spec, dict) else spec
-        for target, definicion in (doc.get("targets") or {}).items():
+        for nombre, spec in _seccion(doc, "variables", ruta, base).items():
+            defaults[nombre] = _valor_de_variable(spec)
+        for target, definicion in _seccion(doc, "targets", ruta, base).items():
             definicion = definicion if isinstance(definicion, dict) else {}
             _fusionar(por_target.setdefault(target, {}), _mapeo(definicion.get("resources")))
             _fusionar(bundle_por_target.setdefault(target, {}), _mapeo(definicion.get("bundle")))
-            _fusionar(
-                variables_por_target.setdefault(target, {}), definicion.get("variables") or {}
+            variables_por_target.setdefault(target, {}).update(
+                {
+                    nombre: _valor_de_variable(spec)
+                    for nombre, spec in _mapeo(definicion.get("variables")).items()
+                }
             )
 
     despliegues = {}
@@ -327,12 +340,34 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
         variables = {**defaults, **variables_por_target.get(target, {})}
         bundle = copy.deepcopy(bundle_comun)
         _fusionar(bundle, bundle_por_target.get(target, {}))
+        if target != SIN_TARGETS:
+            bundle["target"] = target
         despliegues[target] = _Despliegue(recursos=recursos, variables=variables, bundle=bundle)
     return despliegues
 
 
 def _mapeo(valor: object) -> dict:
     return valor if isinstance(valor, dict) else {}
+
+
+def _seccion(doc: dict, clave: str, ruta: str, base: str | None) -> dict:
+    """`variables:` o `targets:` de un documento. Si no es un mapeo, el CLI lo rechaza: aquí
+    también, con código 2, en vez de leerlo como vacío."""
+    valor = doc.get(clave)
+    if valor is None:
+        return {}
+    if not isinstance(valor, dict):
+        donde = f"en la revisión base ({base})" if base else "en el cambio"
+        raise ErrorDeProyecto(f"`{clave}` de {ruta} {donde} no es un mapeo de YAML.")
+    return valor
+
+
+def _valor_de_variable(spec: object) -> object:
+    """El valor de una variable, escrita como `x: valor` o como `x: {default: valor}`. Las
+    variables `lookup` no se resuelven sin conexión: se quedan como referencia."""
+    if isinstance(spec, dict):
+        return spec.get("default") if "default" in spec else None
+    return spec
 
 
 def _buscar(raiz: object, camino: list[str]) -> object:
@@ -365,11 +400,24 @@ def _resolver(valor: object, despliegue: _Despliegue) -> object:
         return str(resuelto)
 
     for _ in range(10):
+        # Una referencia que es el valor entero conserva su tipo: `serverless: ${var.sl}` con
+        # default `true` es el bool `True`, igual que `serverless: true`.
+        completa = _REFERENCIA.fullmatch(valor)
+        if completa:
+            resuelto = _buscar(contexto, completa.group(1).split("."))
+            if resuelto is not None and not isinstance(resuelto, (dict, list, str)):
+                return resuelto
         nuevo = _REFERENCIA.sub(_valor, valor)
-        if nuevo == valor:
+        if nuevo == valor or len(nuevo) > _TOPE_DE_TEXTO:
+            # Un ciclo con varias referencias crece exponencialmente: se deja sin resolver.
             break
         valor = nuevo
     return valor
+
+
+def _comparable(valor: object) -> object:
+    """Una ubicación con `/` final es la misma ubicación: el CLI la normaliza."""
+    return valor.rstrip("/") if isinstance(valor, str) and "/" in valor else valor
 
 
 def _en(targets: list[str]) -> str:
@@ -404,7 +452,7 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
                     for campo in CAMPOS_QUE_RECREAN_POR_TIPO.get(tipo, ()):
                         a = _resolver(_mapeo(definiciones[clave]).get(campo), viejo)
                         b = _resolver(_mapeo(actuales[clave]).get(campo), nuevo)
-                        if a != b:
+                        if _comparable(a) != _comparable(b):
                             recrean.setdefault((tipo, clave, campo, a, b), []).append(target)
 
     for (tipo, clave), donde in sorted(desaparecen.items(), key=lambda x: _orden_de_tipo(x[0][0])):

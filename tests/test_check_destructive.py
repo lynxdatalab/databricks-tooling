@@ -160,15 +160,13 @@ def test_modo_report_nunca_falla_y_expone_los_outputs(repo, monkeypatch, tmp_pat
     repo.commit("borrar el pipeline")
 
     salida = tmp_path / "github_output"
-    codigo = correr(
-        repo, "--mode", "report", "--output-file", str(salida), monkeypatch=monkeypatch
-    )
+    codigo = correr(repo, "--mode", "report", "--output-file", str(salida), monkeypatch=monkeypatch)
     assert codigo == 0
     assert "destructive=true" in salida.read_text(encoding="utf-8")
 
 
 def test_una_base_irresoluble_falla_con_codigo_2(repo, monkeypatch, capsys):
-    """"No pude ver el antes" NO es "no cambió nada" — es justo el silencio que hay que evitar."""
+    """ "No pude ver el antes" NO es "no cambió nada" — es justo el silencio que hay que evitar."""
     monkeypatch.setattr(
         sys, "argv", ["check-destructive", "--root", str(repo.raiz), "--base", "no/existe"]
     )
@@ -253,9 +251,7 @@ def test_la_etiqueta_desbloquea_el_retiro_de_un_dashboard(bundle, monkeypatch, c
     assert "El dashboard `practica` desaparece" in capsys.readouterr().out
 
 
-def test_quitar_un_pipeline_declarado_solo_en_un_target_es_destructivo(
-    bundle, monkeypatch, capsys
-):
+def test_quitar_un_pipeline_declarado_solo_en_un_target_es_destructivo(bundle, monkeypatch, capsys):
     bundle.escribir(
         "resources/pipeline_solo_dev.yml",
         "targets:\n  dev:\n    resources:\n      pipelines:\n        solo_dev:\n"
@@ -304,9 +300,7 @@ def test_cambiar_la_variable_del_catalogo_en_un_target_recrea(bundle, monkeypatc
 
 
 @pytest.mark.parametrize("tipo", ["volumes", "schemas", "registered_models", "tipo_que_no_existe"])
-def test_quitar_un_recurso_de_cualquier_otro_tipo_es_destructivo(
-    bundle, monkeypatch, capsys, tipo
-):
+def test_quitar_un_recurso_de_cualquier_otro_tipo_es_destructivo(bundle, monkeypatch, capsys, tipo):
     """Un tipo que la herramienta no conoce también cuenta: ante la duda, el lado visible."""
     bundle.escribir("resources/otro.yml", f"resources:\n  {tipo}:\n    algo:\n      name: algo\n")
     bundle.commit(f"agregar {tipo}")
@@ -474,9 +468,7 @@ def test_una_variable_que_cambia_de_valor_por_cualquier_camino_recrea(
     assert "cambia `catalog`" in capsys.readouterr().out
 
 
-def test_el_nombre_del_bundle_y_las_referencias_a_recursos_se_resuelven(
-    repo, monkeypatch, capsys
-):
+def test_el_nombre_del_bundle_y_las_referencias_a_recursos_se_resuelven(repo, monkeypatch, capsys):
     plantilla = (
         "bundle:\n  name: {nombre}\nresources:\n  schemas:\n    sch:\n      name: {esquema}\n"
         "      catalog_name: c\n  pipelines:\n    p:\n      catalog: ${{bundle.name}}\n"
@@ -489,7 +481,8 @@ def test_el_nombre_del_bundle_y_las_referencias_a_recursos_se_resuelven(
     assert correr(repo, monkeypatch=monkeypatch) == 1
     salida = capsys.readouterr().out
     assert "`a` → `b`" in salida
-    assert "`s1` → `s2`" in salida
+    # Del pipeline, no del esquema: el esquema también cambia `name` y también imprime `s1` → `s2`.
+    assert "El pipeline `p` cambia `schema`" in salida
 
 
 @pytest.mark.parametrize("roto_en", ["base", "cambio"])
@@ -520,3 +513,134 @@ def test_cambiar_un_campo_que_recrea_un_volumen_o_esquema(bundle, monkeypatch, c
     bundle.commit("después")
     assert correr(bundle, monkeypatch=monkeypatch) == 1
     assert f"cambia `{campo}`" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------------------------
+# Segunda revisión independiente del 04/12/2026: más formas que el CLI lee y la herramienta no, y
+# cambios que la herramienta marcaba sin que el deploy recreara nada.
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raiz", ["bundle.yml", "bundle.yaml"])
+def test_bundle_yml_tambien_es_la_raiz_del_bundle(repo, monkeypatch, capsys, raiz):
+    repo.escribir(
+        raiz,
+        "bundle:\n  name: demo\ntargets:\n  prod:\n    resources:\n      dashboards:\n"
+        "        solo_prod:\n          display_name: x\n",
+    )
+    repo.commit("raíz")
+    repo.escribir(raiz, "bundle:\n  name: demo\ntargets:\n  prod: {}\n")
+    repo.commit("quitar")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`solo_prod` desaparece en prod" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "patron",
+    [
+        "resources/[a-z]*.yml",
+        "resources/[^x]*.yml",
+        "resources/./*.yml",
+        "resources//*.yml",
+        "resources/sub/../*.yml",
+    ],
+)
+def test_un_include_con_clases_o_ruta_sin_limpiar_se_lee(repo, monkeypatch, capsys, patron):
+    """El CLI limpia la ruta del `include` y acepta las clases del glob de Go (visto con 1.11)."""
+    repo.escribir("databricks.yml", f'bundle:\n  name: demo\ninclude:\n  - "{patron}"\n')
+    repo.commit("include")
+    _quitar(repo, "resources/d.yml")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "`tablero` desaparece" in capsys.readouterr().out
+
+
+def test_un_archivo_no_ascii_que_no_cambia_no_desaparece(bundle, monkeypatch, capsys):
+    """Del lado del cambio se lista con `ls-files`: sin `-z`, el archivo «desaparecía»."""
+    bundle.escribir("resources/tablero_práctica.yml", DASHBOARD_TOP)
+    bundle.commit("agregar")
+    bundle.escribir("README.md", "otra cosa\n")
+    bundle.commit("cambio inocuo")
+    assert correr(bundle, monkeypatch=monkeypatch) == 0
+    assert "desaparece" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "contenido",
+    [
+        "- una lista en el nivel superior\n",
+        "variables:\n  - x\n",
+        "targets:\n  - dev\n",
+    ],
+)
+def test_un_documento_o_seccion_que_no_es_mapeo_falla_con_codigo_2(
+    bundle, monkeypatch, capsys, contenido
+):
+    bundle.escribir("resources/d.yml", contenido)
+    bundle.commit("forma inválida")
+    assert correr(bundle, monkeypatch=monkeypatch) == 2
+    assert "resources/d.yml" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("antes", "despues"),
+    [
+        # Renombrar un volumen se hace en sitio (UpdateWithID), no recrea.
+        (
+            "resources:\n  volumes:\n    v:\n      catalog_name: c\n      schema_name: s\n"
+            "      name: forecast\n",
+            "resources:\n  volumes:\n    v:\n      catalog_name: c\n      schema_name: s\n"
+            "      name: forecast_v2\n",
+        ),
+        # Un override de variable escrito como `{default: x}` es el mismo valor.
+        (
+            "variables:\n  c:\n    default: mf\ntargets:\n  dev:\n    variables:\n      c: mf\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.c}\n",
+            "variables:\n  c:\n    default: mf\ntargets:\n  dev:\n    variables:\n"
+            "      c:\n        default: mf\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.c}\n",
+        ),
+        # Una variable con un bool conserva el tipo.
+        (
+            "variables:\n  sl:\n    default: true\n"
+            "resources:\n  pipelines:\n    p:\n      serverless: true\n",
+            "variables:\n  sl:\n    default: true\n"
+            "resources:\n  pipelines:\n    p:\n      serverless: ${var.sl}\n",
+        ),
+        # `${bundle.target}` es el nombre del target.
+        (
+            "targets:\n  dev:\n    resources:\n      pipelines:\n        p:\n"
+            "          catalog: mf_dev\n",
+            "targets:\n  dev:\n    resources:\n      pipelines:\n        p:\n"
+            "          catalog: mf_${bundle.target}\n",
+        ),
+        # Una ubicación con `/` final es la misma.
+        (
+            "resources:\n  schemas:\n    s:\n      name: s\n      catalog_name: c\n"
+            "      storage_root: s3://b/r\n",
+            "resources:\n  schemas:\n    s:\n      name: s\n      catalog_name: c\n"
+            "      storage_root: s3://b/r/\n",
+        ),
+    ],
+    ids=["volumen", "override-con-default", "bool-por-variable", "bundle-target", "barra"],
+)
+def test_lo_que_no_recrea_no_se_reporta(repo, monkeypatch, capsys, antes, despues):
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n" + antes)
+    repo.commit("antes")
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n" + despues)
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 0
+    assert "RECREAR" not in capsys.readouterr().out
+
+
+def test_un_ciclo_de_variables_no_agota_la_memoria(repo, monkeypatch, capsys):
+    """Con 8 referencias por vuelta, diez vueltas serían ~8 GB de texto."""
+    plantilla = (
+        'bundle:\n  name: demo\nvariables:\n  a:\n    default: "' + "${var.a}" * 8 + '"\n'
+        "resources:\n  pipelines:\n    p:\n      catalog: ${var.a}\n      schema: {schema}\n"
+    )
+    repo.escribir("databricks.yml", plantilla.replace("{schema}", "s"))
+    repo.commit("antes")
+    repo.escribir("databricks.yml", plantilla.replace("{schema}", "s2"))
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "cambia `schema`" in capsys.readouterr().out
