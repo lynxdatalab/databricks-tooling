@@ -294,20 +294,27 @@ def _patron_a_regex(patron: str) -> re.Pattern[str]:
             if negada:
                 i += 1
             rangos: list[str] = []
+            leidos = 0
             while True:
-                if i < len(patron) and patron[i] == "]" and rangos:
+                if i < len(patron) and patron[i] == "]" and leidos:
                     i += 1
                     break
                 bajo, i = caracter_escapado(i)
                 alto = bajo
                 if i < len(patron) and patron[i] == "-":
                     alto, i = caracter_escapado(i + 1)
+                leidos += 1
+                if bajo > alto:
+                    continue  # Go acepta un rango invertido (`[z-a]`), que no casa con nada.
                 rangos.append(
                     re.escape(bajo) if alto == bajo else f"{re.escape(bajo)}-{re.escape(alto)}"
                 )
             cuerpo = "".join(rangos)
             # El glob de Go compara carpeta por carpeta: una clase nunca casa con `/`.
-            partes.append(f"(?!/)[^{cuerpo}]" if negada else f"(?!/)[{cuerpo}]")
+            if not cuerpo:
+                partes.append("[^/]" if negada else "(?!)")
+            else:
+                partes.append(f"(?!/)[^{cuerpo}]" if negada else f"(?!/)[{cuerpo}]")
         else:
             partes.append(re.escape(caracter))
             i += 1
@@ -331,11 +338,13 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
         if texto is None:
             continue
         if archivo_raiz is not None:
-            # El CLI falla con «multiple bundle root configuration files found».
-            donde = f"en la revisión base ({base})" if base else "en el cambio"
-            raise ErrorDeProyecto(
-                f"Hay dos raíces de bundle {donde}: {archivo_raiz} y {candidato}."
-            )
+            # El CLI falla con «multiple bundle root configuration files found». Sólo se rechaza
+            # en el cambio: en la base, bloquearía justo el PR que quita la raíz sobrante.
+            if base is None:
+                raise ErrorDeProyecto(
+                    f"Hay dos raíces de bundle en el cambio: {archivo_raiz} y {candidato}."
+                )
+            continue
         archivo_raiz, principal = candidato, _cargar_yaml(texto, candidato, base)
     if archivo_raiz is None:
         patrones = INCLUDE_POR_DEFECTO
@@ -368,6 +377,8 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
                 {
                     nombre: _valor_de_override(spec)
                     for nombre, spec in _mapeo(definicion.get("variables")).items()
+                    # Un override vacío (`n:`) conserva el default, como en el CLI.
+                    if spec is not None
                 }
             )
 
@@ -410,11 +421,22 @@ def _valor_de_variable(spec: object) -> object:
     return spec
 
 
+#: Las claves con que se escribe una variable en su forma larga.
+_CLAVES_DE_VARIABLE = frozenset({"default", "lookup", "description", "type"})
+
+
 def _valor_de_override(spec: object) -> object:
-    """El valor de una variable en `targets.<t>.variables`. Ahí un dict sin `default` ni `lookup`
-    es el valor mismo de una variable compleja: el CLI (1.11) lee `cfg: {catalog: b}` como
-    `default: {catalog: b}`, y lo reemplaza entero."""
-    if isinstance(spec, dict) and ("default" in spec or "lookup" in spec):
+    """El valor de una variable en `targets.<t>.variables`.
+
+    Un dict es la forma larga (`{default: x}`, `{lookup: …}`) sólo si trae `default` o `lookup` y
+    nada fuera de esas claves; si no, es el valor mismo de una variable compleja. Así lo lee el
+    CLI (1.11): `cfg: {catalog: b}` y `cfg: {default: foo, catalog: b}` reemplazan el valor entero.
+    """
+    if (
+        isinstance(spec, dict)
+        and ("default" in spec or "lookup" in spec)
+        and set(spec) <= _CLAVES_DE_VARIABLE
+    ):
         return spec.get("default")
     return spec
 
@@ -475,8 +497,15 @@ CAMPOS_CON_BARRA_NORMALIZADA = frozenset({"storage_location", "storage_root"})
 def _comparable(campo: str, valor: object) -> object:
     """Una ubicación con `/` final es la misma ubicación, en los campos que el CLI normaliza."""
     if campo in CAMPOS_CON_BARRA_NORMALIZADA and isinstance(valor, str):
-        return valor.rstrip("/")
+        # Una sola barra: `x//` contra `x` no está verificado como la misma ubicación.
+        return valor.removesuffix("/")
     return valor
+
+
+def _corto(valor: object, largo: int = 120) -> str:
+    """Un valor para el reporte, acotado: el resumen de un job de GitHub no pasa de 1 MiB."""
+    texto = str(valor)
+    return texto if len(texto) <= largo else f"{texto[: largo - 1]}…"
 
 
 def _en(targets: list[str]) -> str:
@@ -557,7 +586,7 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
             reporte.add(
                 "DESTRUCTIVO",
                 titulo,
-                f"`{a}` → `{b}`. Cambiar este campo obliga a RECREAR el pipeline, "
+                f"`{_corto(a)}` → `{_corto(b)}`. Cambiar este campo obliga a RECREAR el pipeline, "
                 "y al recrearlo se borran sus materialized views y streaming tables.",
                 remedio=(
                     "Si el objetivo es mover tablas y no perderlas, considera "
@@ -570,7 +599,8 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
             reporte.add(
                 "DESTRUCTIVO",
                 titulo,
-                f"`{a}` → `{b}`. Este campo dice dónde vive el {nombre}: cambiarlo puede obligar "
+                f"`{_corto(a)}` → `{_corto(b)}`. Este campo dice dónde vive el {nombre}: "
+                "cambiarlo puede obligar "
                 f"a RECREARLO. {CONSECUENCIA_DE_BORRAR.get(tipo, '')}".rstrip(),
                 remedio=(
                     f"Si es lo que quieres, etiqueta el PR con `{ETIQUETA_DESTRUCCION}`. "

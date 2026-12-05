@@ -731,3 +731,107 @@ def test_dos_raices_de_bundle_fallan_con_codigo_2(repo, monkeypatch, capsys):
     repo.commit("dos raíces")
     assert correr(repo, monkeypatch=monkeypatch) == 2
     assert "dos raíces" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------------------------
+# Cuarta revisión independiente del 04/12/2026. Cada caso que deja de marcarse lleva al lado el
+# parecido que sí se sigue marcando (aprendizaje #81).
+# --------------------------------------------------------------------------------------------
+
+COMPLEJA = "variables:\n  cfg:\n    type: complex\n    default:\n      catalog: a\n"
+
+
+@pytest.mark.parametrize(
+    ("antes", "despues", "recrea"),
+    [
+        # Un override vacío conserva el default: si el default cambia, el catálogo cambia.
+        (
+            "variables:\n  n:\n    default: n0\ntargets:\n  dev:\n    variables:\n      n:\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.n}\n",
+            "variables:\n  n:\n    default: n1\ntargets:\n  dev:\n    variables:\n      n:\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.n}\n",
+            True,
+        ),
+        # Un dict con `default` y otras claves es el valor entero de la variable compleja.
+        (
+            COMPLEJA + "targets:\n  dev:\n    variables:\n      cfg:\n        default: foo\n"
+            "        catalog: b\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.cfg.catalog}\n",
+            COMPLEJA + "targets:\n  dev:\n    variables:\n      cfg:\n        default: foo\n"
+            "        catalog: c\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.cfg.catalog}\n",
+            True,
+        ),
+        # Su gemela: `{default: x, description: y}` es la forma larga, y su `default` es el valor.
+        (
+            "variables:\n  c:\n    default: a\ntargets:\n  dev:\n    variables:\n      c:\n"
+            "        default: mf\n        description: d\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.c}\n",
+            "variables:\n  c:\n    default: a\ntargets:\n  dev:\n    variables:\n      c:\n"
+            "        default: mf2\n        description: d\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.c}\n",
+            True,
+        ),
+        # Sólo una `/` final se normaliza: `x//` contra `x` se sigue marcando.
+        (
+            "resources:\n  volumes:\n    v:\n      name: v\n      storage_location: s3://b/x//\n",
+            "resources:\n  volumes:\n    v:\n      name: v\n      storage_location: s3://b/x\n",
+            True,
+        ),
+    ],
+    ids=["override-vacio", "compleja-con-default", "forma-larga", "doble-barra"],
+)
+def test_overrides_y_ubicaciones_como_los_lee_el_cli(
+    repo, monkeypatch, capsys, antes, despues, recrea
+):
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n" + antes)
+    repo.commit("antes")
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n" + despues)
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == (1 if recrea else 0)
+    assert ("RECREAR" in capsys.readouterr().out) is recrea
+
+
+@pytest.mark.parametrize(
+    ("patron", "lo_lee"),
+    [("resources/[z-a].yml", False), ("resources/[z-ad].yml", True)],
+)
+def test_un_rango_invertido_no_casa_con_nada_y_no_truena(repo, monkeypatch, capsys, patron, lo_lee):
+    """Go acepta `[z-a]` y no casa con nada; antes, aquí, `re.error`."""
+    repo.escribir("databricks.yml", f"bundle:\n  name: demo\ninclude:\n  - '{patron}'\n")
+    repo.commit("include")
+    _quitar(repo, "resources/d.yml")
+    assert correr(repo, monkeypatch=monkeypatch) == (1 if lo_lee else 0)
+    assert ("`tablero` desaparece" in capsys.readouterr().out) is lo_lee
+
+
+def test_quitar_la_raiz_sobrante_no_se_bloquea(repo, monkeypatch, capsys):
+    """Dos raíces en la base: el PR que quita una no puede salir con código 2."""
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n")
+    repo.escribir("bundle.yml", "bundle:\n  name: demo\n")
+    repo.commit("dos raíces")
+    repo.borrar("bundle.yml")
+    repo.commit("quitar la sobrante")
+    assert correr(repo, monkeypatch=monkeypatch) == 0
+
+
+def test_el_tope_acota_un_ciclo_de_variables():
+    """Sin tope, cuatro referencias por vuelta llegan a ~8 MB en diez vueltas."""
+    from lakehouse_tooling.check_destructive import _TOPE_DE_TEXTO, _Despliegue, _resolver
+
+    despliegue = _Despliegue(recursos={}, variables={"a": "${var.a}" * 4}, bundle={})
+    assert len(_resolver("${var.a}", despliegue)) <= 4 * _TOPE_DE_TEXTO
+
+
+def test_un_valor_enorme_no_infla_el_reporte(repo, monkeypatch, capsys):
+    """El resumen de un job de GitHub acepta hasta 1 MiB."""
+    plantilla = (
+        'bundle:\n  name: demo\nvariables:\n  a:\n    default: "VALOR"\n'
+        "resources:\n  pipelines:\n    p:\n      catalog: ${var.a}\n"
+    )
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "x" + "${var.a}" * 1000))
+    repo.commit("antes")
+    repo.escribir("databricks.yml", plantilla.replace("VALOR", "y" + "${var.a}" * 1000))
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert len(capsys.readouterr().out) < 20_000
