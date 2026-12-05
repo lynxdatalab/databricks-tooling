@@ -254,31 +254,63 @@ def _patron_a_regex(patron: str) -> re.Pattern[str]:
     `*` no cruza carpetas, y `**` tampoco: el CLI (1.11) usa el glob de Go, donde `**` vale lo
     mismo que `*` (con `resources/**/*.yml` leyó `resources/sub/b.yml`, no `resources/a.yml` ni
     `resources/sub/deep/c.yml`). La ruta se limpia antes, como la limpia el CLI (`./`, `/./`, `//`
-    y `..`), y se aceptan las clases `[a-z]` y `[^b]` y el escape `\\`. No es `fnmatch`, cuyo `*`
-    también casa con `/`.
+    y `..`). Las clases (`[a-z]`, `[^b]`) y el escape `\\` siguen la gramática de `filepath.Match`
+    de Go, y un patrón que Go rechaza (`[a`, `[]a]`, `[a-]`, `\\` final) sale con código 2, como
+    el CLI sale con «syntax error in pattern». No es `fnmatch`, cuyo `*` también casa con `/`.
     """
+    original = patron
     patron = posixpath.normpath(patron)
+
+    def invalido() -> ErrorDeProyecto:
+        return ErrorDeProyecto(f"El patrón de `include` `{original}` no es un glob válido.")
+
+    def caracter_escapado(k: int) -> tuple[str, int]:
+        """Un carácter de una clase, con su escape. Como `getEsc` de Go."""
+        if k >= len(patron) or patron[k] in "-]":
+            raise invalido()
+        if patron[k] == "\\":
+            k += 1
+            if k >= len(patron):
+                raise invalido()
+        return patron[k], k + 1
+
     partes, i = [], 0
     while i < len(patron):
         caracter = patron[i]
         if caracter == "*":
             partes.append("[^/]*")
+            i += 1
         elif caracter == "?":
             partes.append("[^/]")
-        elif caracter == "\\" and i + 1 < len(patron):
             i += 1
-            partes.append(re.escape(patron[i]))
-        elif caracter == "[" and (fin := patron.find("]", i + 2)) != -1:
-            clase = patron[i + 1 : fin]
-            negada = clase.startswith("^")
-            cuerpo = clase[1:] if negada else clase
-            cuerpo = "".join(c if c == "-" else re.escape(c) for c in cuerpo.replace("\\", ""))
+        elif caracter == "\\":
+            if i + 1 >= len(patron):
+                raise invalido()
+            partes.append(re.escape(patron[i + 1]))
+            i += 2
+        elif caracter == "[":
+            i += 1
+            negada = i < len(patron) and patron[i] == "^"
+            if negada:
+                i += 1
+            rangos: list[str] = []
+            while True:
+                if i < len(patron) and patron[i] == "]" and rangos:
+                    i += 1
+                    break
+                bajo, i = caracter_escapado(i)
+                alto = bajo
+                if i < len(patron) and patron[i] == "-":
+                    alto, i = caracter_escapado(i + 1)
+                rangos.append(
+                    re.escape(bajo) if alto == bajo else f"{re.escape(bajo)}-{re.escape(alto)}"
+                )
+            cuerpo = "".join(rangos)
             # El glob de Go compara carpeta por carpeta: una clase nunca casa con `/`.
-            partes.append(f"[^/{cuerpo}]" if negada else f"(?!/)[{cuerpo}]")
-            i = fin
+            partes.append(f"(?!/)[^{cuerpo}]" if negada else f"(?!/)[{cuerpo}]")
         else:
             partes.append(re.escape(caracter))
-        i += 1
+            i += 1
     return re.compile(re.sub(r"(?:\[\^/\]\*)+", "[^/]*", "".join(partes)) + r"\Z")
 
 
@@ -296,9 +328,15 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
     archivo_raiz, principal = None, {}
     for candidato in ARCHIVOS_RAIZ:
         texto = _leer(raiz, base, candidato)
-        if texto is not None:
-            archivo_raiz, principal = candidato, _cargar_yaml(texto, candidato, base)
-            break
+        if texto is None:
+            continue
+        if archivo_raiz is not None:
+            # El CLI falla con «multiple bundle root configuration files found».
+            donde = f"en la revisión base ({base})" if base else "en el cambio"
+            raise ErrorDeProyecto(
+                f"Hay dos raíces de bundle {donde}: {archivo_raiz} y {candidato}."
+            )
+        archivo_raiz, principal = candidato, _cargar_yaml(texto, candidato, base)
     if archivo_raiz is None:
         patrones = INCLUDE_POR_DEFECTO
     else:
@@ -328,7 +366,7 @@ def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
             _fusionar(bundle_por_target.setdefault(target, {}), _mapeo(definicion.get("bundle")))
             variables_por_target.setdefault(target, {}).update(
                 {
-                    nombre: _valor_de_variable(spec)
+                    nombre: _valor_de_override(spec)
                     for nombre, spec in _mapeo(definicion.get("variables")).items()
                 }
             )
@@ -351,8 +389,9 @@ def _mapeo(valor: object) -> dict:
 
 
 def _seccion(doc: dict, clave: str, ruta: str, base: str | None) -> dict:
-    """`variables:` o `targets:` de un documento. Si no es un mapeo, el CLI lo rechaza: aquí
-    también, con código 2, en vez de leerlo como vacío."""
+    """`variables:` o `targets:` de un documento. Si no es un mapeo, el CLI (1.11) avisa
+    («expected map») y descarta la sección; aquí sale con código 2, del lado visible, porque
+    descartar en silencio unos targets es dejar de compararlos."""
     valor = doc.get(clave)
     if valor is None:
         return {}
@@ -363,10 +402,20 @@ def _seccion(doc: dict, clave: str, ruta: str, base: str | None) -> dict:
 
 
 def _valor_de_variable(spec: object) -> object:
-    """El valor de una variable, escrita como `x: valor` o como `x: {default: valor}`. Las
-    variables `lookup` no se resuelven sin conexión: se quedan como referencia."""
+    """El valor de una variable declarada en `variables:`, escrita como `x: valor` o como
+    `x: {default: valor}`. Las variables `lookup` no se resuelven sin conexión: se quedan como
+    referencia."""
     if isinstance(spec, dict):
         return spec.get("default") if "default" in spec else None
+    return spec
+
+
+def _valor_de_override(spec: object) -> object:
+    """El valor de una variable en `targets.<t>.variables`. Ahí un dict sin `default` ni `lookup`
+    es el valor mismo de una variable compleja: el CLI (1.11) lee `cfg: {catalog: b}` como
+    `default: {catalog: b}`, y lo reemplaza entero."""
+    if isinstance(spec, dict) and ("default" in spec or "lookup" in spec):
+        return spec.get("default")
     return spec
 
 
@@ -408,16 +457,26 @@ def _resolver(valor: object, despliegue: _Despliegue) -> object:
             if resuelto is not None and not isinstance(resuelto, (dict, list, str)):
                 return resuelto
         nuevo = _REFERENCIA.sub(_valor, valor)
-        if nuevo == valor or len(nuevo) > _TOPE_DE_TEXTO:
-            # Un ciclo con varias referencias crece exponencialmente: se deja sin resolver.
+        if nuevo == valor:
             break
         valor = nuevo
+        if len(valor) > _TOPE_DE_TEXTO:
+            # Un ciclo con varias referencias crece exponencialmente: se para aquí, con lo ya
+            # sustituido. Un valor largo legítimo ya quedó resuelto en esta vuelta.
+            break
     return valor
 
 
-def _comparable(valor: object) -> object:
-    """Una ubicación con `/` final es la misma ubicación: el CLI la normaliza."""
-    return valor.rstrip("/") if isinstance(valor, str) and "/" in valor else valor
+#: Campos cuya `/` final normaliza el CLI (1.11, `normalize_slash`). El `storage` de un pipeline
+#: NO está: ahí `dbfs:/a/` → `dbfs:/a` recrea.
+CAMPOS_CON_BARRA_NORMALIZADA = frozenset({"storage_location", "storage_root"})
+
+
+def _comparable(campo: str, valor: object) -> object:
+    """Una ubicación con `/` final es la misma ubicación, en los campos que el CLI normaliza."""
+    if campo in CAMPOS_CON_BARRA_NORMALIZADA and isinstance(valor, str):
+        return valor.rstrip("/")
+    return valor
 
 
 def _en(targets: list[str]) -> str:
@@ -452,7 +511,7 @@ def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None
                     for campo in CAMPOS_QUE_RECREAN_POR_TIPO.get(tipo, ()):
                         a = _resolver(_mapeo(definiciones[clave]).get(campo), viejo)
                         b = _resolver(_mapeo(actuales[clave]).get(campo), nuevo)
-                        if _comparable(a) != _comparable(b):
+                        if _comparable(campo, a) != _comparable(campo, b):
                             recrean.setdefault((tipo, clave, campo, a, b), []).append(target)
 
     for (tipo, clave), donde in sorted(desaparecen.items(), key=lambda x: _orden_de_tipo(x[0][0])):

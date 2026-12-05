@@ -644,3 +644,90 @@ def test_un_ciclo_de_variables_no_agota_la_memoria(repo, monkeypatch, capsys):
     repo.commit("después")
     assert correr(repo, monkeypatch=monkeypatch) == 1
     assert "cambia `schema`" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------------------------
+# Tercera revisión independiente del 04/12/2026: la ronda anterior abrió falsos negativos al
+# quitar falsos positivos, y leía las clases del glob distinto que Go.
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("antes", "despues"),
+    [
+        # Override abreviado de una variable compleja: el CLI lo lee como `default:` y lo
+        # reemplaza entero.
+        (
+            "variables:\n  cfg:\n    type: complex\n    default:\n      catalog: a\n"
+            "targets:\n  dev:\n    variables:\n      cfg:\n        catalog: b\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.cfg.catalog}\n",
+            "variables:\n  cfg:\n    type: complex\n    default:\n      catalog: a\n"
+            "targets:\n  dev:\n    variables:\n      cfg:\n        catalog: c\n"
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.cfg.catalog}\n",
+        ),
+        # La `/` final del `storage` de un pipeline NO se normaliza: recrea.
+        (
+            "resources:\n  pipelines:\n    p:\n      storage: dbfs:/pipelines/x/\n",
+            "resources:\n  pipelines:\n    p:\n      storage: dbfs:/pipelines/x\n",
+        ),
+        # Un valor largo que cambia se compara resuelto.
+        (
+            'variables:\n  l:\n    default: "' + "a" * 10_001 + '"\n'
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.l}\n",
+            'variables:\n  l:\n    default: "' + "b" * 10_001 + '"\n'
+            "resources:\n  pipelines:\n    p:\n      catalog: ${var.l}\n",
+        ),
+    ],
+    ids=["override-complejo-abreviado", "storage-con-barra", "valor-largo"],
+)
+def test_lo_que_si_recrea_se_sigue_reportando(repo, monkeypatch, capsys, antes, despues):
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n" + antes)
+    repo.commit("antes")
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n" + despues)
+    repo.commit("después")
+    assert correr(repo, monkeypatch=monkeypatch) == 1
+    assert "RECREAR" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("patron", "archivo", "lo_lee"),
+    [
+        # Dentro de una clase, `\-` es un guion literal y no forma rango (visto con el CLI 1.11).
+        (r"resources/[a\-z].yml", "resources/-.yml", True),
+        (r"resources/[a\-z].yml", "resources/m.yml", False),
+        (r"resources/[a\]b].yml", "resources/].yml", True),
+        # Fuera de una clase, `\d` es una `d`.
+        (r"resources/\d.yml", "resources/d.yml", True),
+        # Una clase nunca casa con `/`: el glob de Go compara carpeta por carpeta.
+        ("resources[^x]d.yml", "resources/d.yml", False),
+        ("resources[.-0]d.yml", "resources/d.yml", False),
+    ],
+)
+def test_las_clases_y_escapes_del_glob_se_leen_como_en_go(
+    repo, monkeypatch, capsys, patron, archivo, lo_lee
+):
+    repo.escribir("databricks.yml", f"bundle:\n  name: demo\ninclude:\n  - '{patron}'\n")
+    repo.commit("include")
+    _quitar(repo, archivo)
+    assert correr(repo, monkeypatch=monkeypatch) == (1 if lo_lee else 0)
+    assert ("`tablero` desaparece" in capsys.readouterr().out) is lo_lee
+
+
+@pytest.mark.parametrize(
+    "patron", ["resources/[a.yml", "resources/[]a].yml", "resources/[a-].yml", "x\\"]
+)
+def test_un_glob_que_go_rechaza_falla_con_codigo_2(repo, monkeypatch, capsys, patron):
+    """El CLI sale con «syntax error in pattern»; aquí salía un traceback o se leía otra cosa."""
+    repo.escribir("databricks.yml", f"bundle:\n  name: demo\ninclude:\n  - '{patron}'\n")
+    repo.commit("include inválido")
+    assert correr(repo, monkeypatch=monkeypatch) == 2
+    assert "no es un glob válido" in capsys.readouterr().err
+
+
+def test_dos_raices_de_bundle_fallan_con_codigo_2(repo, monkeypatch, capsys):
+    """El CLI falla con «multiple bundle root configuration files found»."""
+    repo.escribir("databricks.yml", "bundle:\n  name: demo\n")
+    repo.escribir("bundle.yml", "bundle:\n  name: demo\n")
+    repo.commit("dos raíces")
+    assert correr(repo, monkeypatch=monkeypatch) == 2
+    assert "dos raíces" in capsys.readouterr().err
