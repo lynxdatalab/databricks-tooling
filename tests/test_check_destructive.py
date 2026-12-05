@@ -181,3 +181,199 @@ def test_sin_tables_lock_avisa_pero_no_bloquea(repo, monkeypatch, capsys):
     repo.commit("sin lock")
     assert correr(repo, monkeypatch=monkeypatch) == 0
     assert "No hay `tables.lock`" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------------------------
+# Caso 3, en cualquier forma de declarar: por target, en databricks.yml, y de cualquier tipo
+#
+# Hasta el 04/12/2026 la herramienta sólo leía el `resources:` de primer nivel de
+# `resources/*.yml`, y sólo de pipelines y jobs. demo#17 quitó un dashboard declarado en
+# `targets.dev`: el PR pasó en verde y el deploy de dev falló con «requires destructive actions».
+# --------------------------------------------------------------------------------------------
+
+BUNDLE_TRES_TARGETS = """
+bundle:
+  name: demo
+include:
+  - resources/*.yml
+variables:
+  catalog_silver:
+    default: cat_dev_silver
+targets:
+  dev:
+    default: true
+  qa:
+    variables:
+      catalog_silver: cat_qa_silver
+  prod:
+    variables:
+      catalog_silver: cat_prod_silver
+"""
+
+DASHBOARD_SOLO_DEV = """
+targets:
+  dev:
+    resources:
+      dashboards:
+        practica:
+          display_name: Práctica
+          file_path: ../src/dashboards/practica.lvdash.json
+"""
+
+
+@pytest.fixture
+def bundle(repo: RepoFalso) -> RepoFalso:
+    """El repo de siempre, con un `databricks.yml` de tres targets."""
+    repo.escribir("databricks.yml", BUNDLE_TRES_TARGETS)
+    repo.commit("bundle con tres targets")
+    return repo
+
+
+def test_quitar_un_dashboard_declarado_en_un_target_es_destructivo(bundle, monkeypatch, capsys):
+    bundle.escribir("resources/dashboard_practica.yml", DASHBOARD_SOLO_DEV)
+    bundle.commit("agregar dashboard")
+    bundle.borrar("resources/dashboard_practica.yml")
+    bundle.commit("quitar dashboard")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr()
+    assert "El dashboard `practica` desaparece" in salida.out
+    assert "en dev" in salida.out
+    assert "acepta-destruccion" in salida.err
+
+
+def test_la_etiqueta_desbloquea_el_retiro_de_un_dashboard(bundle, monkeypatch):
+    bundle.escribir("resources/dashboard_practica.yml", DASHBOARD_SOLO_DEV)
+    bundle.commit("agregar dashboard")
+    bundle.borrar("resources/dashboard_practica.yml")
+    bundle.commit("quitar dashboard")
+
+    assert correr(bundle, "--labels", "acepta-destruccion", monkeypatch=monkeypatch) == 0
+
+
+def test_quitar_un_pipeline_declarado_solo_en_un_target_es_destructivo(
+    bundle, monkeypatch, capsys
+):
+    bundle.escribir(
+        "resources/pipeline_solo_dev.yml",
+        "targets:\n  dev:\n    resources:\n      pipelines:\n        solo_dev:\n"
+        "          catalog: ${var.catalog_silver}\n          schema: pruebas\n",
+    )
+    bundle.commit("pipeline sólo en dev")
+    bundle.borrar("resources/pipeline_solo_dev.yml")
+    bundle.commit("quitarlo")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr().out
+    assert "El pipeline `solo_dev` desaparece" in salida
+    assert "en dev" in salida
+
+
+def test_un_override_de_target_que_cambia_el_catalogo_recrea(bundle, monkeypatch, capsys):
+    texto = (bundle.raiz / "databricks.yml").read_text(encoding="utf-8")
+    bundle.escribir(
+        "databricks.yml",
+        texto.replace(
+            "  qa:\n",
+            "  qa:\n    resources:\n      pipelines:\n        silver_ventas:\n"
+            "          catalog: otro_catalogo\n",
+        ),
+    )
+    bundle.commit("override en qa")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr().out
+    assert "cambia `catalog`" in salida
+    assert "RECREAR" in salida
+    assert "en qa" in salida
+    assert "en dev" not in salida
+
+
+def test_cambiar_la_variable_del_catalogo_en_un_target_recrea(bundle, monkeypatch, capsys):
+    """El texto del recurso no cambia (`${var.catalog_silver}`), pero el valor en qa sí."""
+    texto = (bundle.raiz / "databricks.yml").read_text(encoding="utf-8")
+    bundle.escribir("databricks.yml", texto.replace("cat_qa_silver", "cat_qa_silver_v2"))
+    bundle.commit("mover qa de catálogo")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr().out
+    assert "`cat_qa_silver` → `cat_qa_silver_v2`" in salida
+    assert "en qa" in salida
+
+
+@pytest.mark.parametrize("tipo", ["volumes", "schemas", "registered_models", "tipo_que_no_existe"])
+def test_quitar_un_recurso_de_cualquier_otro_tipo_es_destructivo(
+    bundle, monkeypatch, capsys, tipo
+):
+    """Un tipo que la herramienta no conoce también cuenta: ante la duda, el lado visible."""
+    bundle.escribir("resources/otro.yml", f"resources:\n  {tipo}:\n    algo:\n      name: algo\n")
+    bundle.commit(f"agregar {tipo}")
+    bundle.borrar("resources/otro.yml")
+    bundle.commit(f"quitar {tipo}")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr()
+    assert "`algo` desaparece" in salida.out
+    assert "en dev, qa, prod" in salida.out
+    assert "acepta-destruccion" in salida.err
+
+
+def test_quitar_un_job_de_un_target_solo_avisa(bundle, monkeypatch, capsys):
+    bundle.escribir(
+        "resources/job_dev.yml",
+        "targets:\n  dev:\n    resources:\n      jobs:\n        refresco:\n          name: r\n",
+    )
+    bundle.commit("job sólo en dev")
+    bundle.borrar("resources/job_dev.yml")
+    bundle.commit("quitarlo")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 0
+    assert "El job `refresco` desaparece" in capsys.readouterr().out
+
+
+def test_mover_un_dashboard_a_un_solo_target_lo_quita_de_los_demas(bundle, monkeypatch, capsys):
+    bundle.escribir(
+        "resources/dashboard_practica.yml",
+        "resources:\n  dashboards:\n    practica:\n      display_name: Práctica\n",
+    )
+    bundle.commit("dashboard en todos los targets")
+    bundle.escribir("resources/dashboard_practica.yml", DASHBOARD_SOLO_DEV)
+    bundle.commit("dejarlo sólo en dev")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    salida = capsys.readouterr().out
+    assert "El dashboard `practica` desaparece" in salida
+    assert "en qa, prod" in salida
+
+
+def test_un_recurso_declarado_en_databricks_yml_tambien_cuenta(bundle, monkeypatch, capsys):
+    texto = (bundle.raiz / "databricks.yml").read_text(encoding="utf-8")
+    bundle.escribir(
+        "databricks.yml",
+        texto + "resources:\n  dashboards:\n    en_raiz:\n      display_name: x\n",
+    )
+    bundle.commit("dashboard en databricks.yml")
+    bundle.escribir("databricks.yml", texto)
+    bundle.commit("quitarlo")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 1
+    assert "El dashboard `en_raiz` desaparece" in capsys.readouterr().out
+
+
+def test_un_cambio_inocuo_con_targets_no_reporta_nada(bundle, monkeypatch, capsys):
+    """Los overrides de target que no cambian nada no pueden producir hallazgos."""
+    texto = (bundle.raiz / "databricks.yml").read_text(encoding="utf-8")
+    bundle.escribir(
+        "databricks.yml",
+        texto.replace(
+            "  dev:\n    default: true\n",
+            "  dev:\n    default: true\n    resources:\n      pipelines:\n"
+            "        silver_ventas:\n          development: true\n",
+        ),
+    )
+    bundle.commit("override inocuo en dev")
+    bundle.escribir("resources/dashboard_practica.yml", DASHBOARD_SOLO_DEV)
+    bundle.commit("agregar un dashboard")
+
+    assert correr(bundle, monkeypatch=monkeypatch) == 0
+    assert "✅" in capsys.readouterr().out

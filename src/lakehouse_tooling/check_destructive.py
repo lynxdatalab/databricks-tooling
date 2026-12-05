@@ -13,8 +13,13 @@ alarma**:
      → Fuerza RECREACIÓN: se borra el pipeline y con él sus materialized views y streaming tables.
      → El CLI sí pide confirmación (desde 0.228.0), pero en CI no hay terminal que responda.
 
-  3. Renombrar la clave del recurso o borrar su .yml.
-     → Delete + create. Mismo efecto que el 2.
+  3. Que un recurso desaparezca: renombrar su clave, borrar su .yml, o sacarlo de un target.
+     → Un pipeline: delete + create, mismo efecto que el 2.
+     → Un dashboard, un volumen, un esquema o cualquier otro tipo salvo los jobs: el deploy lo
+       borra, y `bundle deploy` pide aprobación — el deploy automático del merge falla.
+     → Se lee el bundle como lo lee el CLI: `databricks.yml` y su `include`, con el `resources:`
+       de primer nivel y el de cada `targets.<t>.resources`, y se compara target por target.
+
 
   4. Marcar una tabla como retirada, en los repos que llevan contrato.
      → Se DESTRUYE al vencer el periodo de gracia. Es deliberado, y por eso se separa del caso 1:
@@ -38,6 +43,8 @@ Uso:
 from __future__ import annotations
 
 import argparse
+import copy
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -126,81 +133,260 @@ def _verificar_base(raiz: Path, base: str) -> str | None:
 
 # --------------------------------------------------------------------------------------------
 # A. Recursos del bundle
+#
+# Se leen como los lee el CLI: `databricks.yml` más los archivos de su `include`, con el
+# `resources:` de primer nivel y el de cada `targets.<t>.resources`, y se comparan POR TARGET.
+# Hasta el 04/12/2026 sólo se leía el primer nivel de `resources/*.yml` y sólo pipelines y jobs:
+# un dashboard declarado en `targets.dev` se quitó por PR, el CI pasó en verde y el deploy de dev
+# falló con «the deployment requires destructive actions».
 # --------------------------------------------------------------------------------------------
 
+#: Lo que se lee cuando una revisión no tiene `databricks.yml` o no declara `include`.
+INCLUDE_POR_DEFECTO = ("resources/*.yml", "resources/*.yaml")
 
-def _recursos_de_yaml(texto: str, tipo: str) -> dict[str, dict]:
-    """{clave del recurso: definición} de los recursos de un tipo en un resources/*.yml."""
+#: Nombre del único despliegue de un bundle que no declara targets. No se imprime.
+SIN_TARGETS = ""
+
+#: Tipos cuyo borrado sólo avisa: no guardan datos y se recrean volviendo a desplegar. Cualquier
+#: otro tipo —también uno que esta herramienta no conozca— es DESTRUCTIVO: ante la duda, el lado
+#: visible. Un falso positivo cuesta una etiqueta; un falso negativo, un deploy roto o datos.
+TIPOS_SIN_DATOS = frozenset({"jobs"})
+
+#: Cómo se nombra cada tipo en el reporte. Un tipo que no esté aquí se nombra por su clave.
+NOMBRE_DEL_TIPO = {
+    "pipelines": "pipeline",
+    "jobs": "job",
+    "dashboards": "dashboard",
+    "volumes": "volumen",
+    "schemas": "esquema",
+    "registered_models": "modelo registrado",
+    "apps": "app",
+    "experiments": "experimento",
+    "models": "modelo",
+    "model_serving_endpoints": "endpoint de serving",
+    "quality_monitors": "monitor de calidad",
+    "clusters": "cluster",
+    "sql_warehouses": "SQL warehouse",
+    "secret_scopes": "secret scope",
+    "alerts": "alerta",
+}
+
+#: Qué se pierde al borrar los tipos que guardan algo. Los demás llevan el texto genérico.
+CONSECUENCIA_DE_BORRAR = {
+    "pipelines": (
+        "Al borrarse un pipeline se borran TODAS sus materialized views y streaming tables."
+    ),
+    "dashboards": (
+        "El deploy borra el dashboard del workspace. `bundle deploy` lo trata como acción "
+        "destructiva: el deploy automático del merge falla con «the deployment requires "
+        "destructive actions», y todos los merges siguientes fallan igual hasta que se autorice."
+    ),
+    "volumes": "El deploy borra el volumen. Si es managed, con él se borran sus archivos.",
+    "schemas": "El deploy borra el esquema, y con él lo que contiene.",
+}
+
+_VARIABLE = re.compile(r"\$\{var\.([A-Za-z0-9_]+)\}")
+
+
+@dataclass
+class _Despliegue:
+    """Lo que un target despliega: sus recursos ya combinados y sus variables resueltas."""
+
+    recursos: dict[str, dict[str, dict]]  # {tipo: {clave: definición}}
+    variables: dict[str, object]
+
+
+def _cargar_yaml(texto: str | None) -> dict:
+    if not texto:
+        return {}
     try:
-        datos = yaml.safe_load(texto) or {}
+        datos = yaml.safe_load(texto)
     except yaml.YAMLError:
         # Un YAML roto lo reporta el `bundle validate`; aquí solo significa "no puedo comparar".
         return {}
-    return (datos.get("resources") or {}).get(tipo) or {}
+    return datos if isinstance(datos, dict) else {}
 
 
-def _contenidos_de_resources(raiz: Path, base: str | None) -> list[str]:
-    """El texto de cada resources/*.yml, en HEAD (base=None) o en la revisión base."""
+def _leer(raiz: Path, base: str | None, ruta: str) -> str | None:
+    """Un archivo en el árbol de trabajo (base=None) o en la revisión base."""
     if base is None:
-        return [
-            p.read_text(encoding="utf-8") for p in sorted((raiz / "resources").glob("*.y*ml"))
-        ]
-    return [
-        contenido
-        for nombre in _listar_en_base(raiz, base, "resources")
-        if nombre.endswith((".yml", ".yaml"))
-        if (contenido := _leer_en_base(raiz, base, f"resources/{nombre}")) is not None
-    ]
+        archivo = raiz / ruta
+        return archivo.read_text(encoding="utf-8") if archivo.is_file() else None
+    return _leer_en_base(raiz, base, ruta)
 
 
-def _recolectar(raiz: Path, base: str | None, tipo: str) -> dict[str, dict]:
-    encontrados: dict[str, dict] = {}
-    for contenido in _contenidos_de_resources(raiz, base):
-        encontrados.update(_recursos_de_yaml(contenido, tipo))
-    return encontrados
+def _archivos(raiz: Path, base: str | None) -> list[str]:
+    """Rutas relativas de los archivos del repo, en el árbol de trabajo o en la revisión base."""
+    if base is None:
+        _, salida = _git(raiz, "ls-files", "--cached", "--others", "--exclude-standard")
+    else:
+        _, salida = _git(raiz, "ls-tree", "-r", "--name-only", base)
+    return [ln.strip() for ln in salida.splitlines() if ln.strip()]
 
 
-def revisar_pipelines(raiz: Path, base: str, reporte: Reporte, docs: str) -> None:
-    antes = _recolectar(raiz, base, "pipelines")
-    ahora = _recolectar(raiz, None, "pipelines")
+def _patron_a_regex(patron: str) -> re.Pattern[str]:
+    """Un glob de `include` como regex: `*` no cruza carpetas y `**/` cruza cualquier número.
 
-    for clave in sorted(set(antes) - set(ahora)):
+    No es `fnmatch`, cuyo `*` también casa con `/` y metería `resources/sub/x.yml` en
+    `resources/*.yml`, que el CLI no lee.
+    """
+    partes, i = [], 0
+    while i < len(patron):
+        if patron.startswith("**/", i):
+            partes.append("(?:.*/)?")
+            i += 3
+        elif patron[i] == "*":
+            partes.append("[^/]*")
+            i += 1
+        elif patron[i] == "?":
+            partes.append("[^/]")
+            i += 1
+        else:
+            partes.append(re.escape(patron[i]))
+            i += 1
+    return re.compile("".join(partes) + r"\Z")
+
+
+def _fusionar(destino: dict, origen: dict) -> None:
+    """Combina `origen` sobre `destino`, recursivo en los dicts: así se aplica un override."""
+    for clave, valor in origen.items():
+        if isinstance(valor, dict) and isinstance(destino.get(clave), dict):
+            _fusionar(destino[clave], valor)
+        else:
+            destino[clave] = copy.deepcopy(valor)
+
+
+def _despliegues(raiz: Path, base: str | None) -> dict[str, _Despliegue]:
+    """{target: lo que despliega} según el bundle de una revisión."""
+    principal = _cargar_yaml(_leer(raiz, base, "databricks.yml"))
+    patrones = principal.get("include") or INCLUDE_POR_DEFECTO
+    regexes = [_patron_a_regex(str(p)) for p in patrones]
+    incluidos = sorted(
+        ruta
+        for ruta in _archivos(raiz, base)
+        if ruta != "databricks.yml" and any(rx.match(ruta) for rx in regexes)
+    )
+    documentos = [principal, *(_cargar_yaml(_leer(raiz, base, r)) for r in incluidos)]
+
+    comunes: dict = {}
+    defaults: dict[str, object] = {}
+    por_target: dict[str, dict] = {}
+    variables_por_target: dict[str, dict] = {}
+    for doc in documentos:
+        _fusionar(comunes, doc.get("resources") or {})
+        for nombre, spec in (doc.get("variables") or {}).items():
+            defaults[nombre] = spec.get("default") if isinstance(spec, dict) else spec
+        for target, definicion in (doc.get("targets") or {}).items():
+            definicion = definicion if isinstance(definicion, dict) else {}
+            _fusionar(por_target.setdefault(target, {}), definicion.get("resources") or {})
+            _fusionar(
+                variables_por_target.setdefault(target, {}), definicion.get("variables") or {}
+            )
+
+    despliegues = {}
+    for target in por_target or [SIN_TARGETS]:
+        recursos = copy.deepcopy(comunes)
+        _fusionar(recursos, por_target.get(target, {}))
+        variables = {**defaults, **variables_por_target.get(target, {})}
+        despliegues[target] = _Despliegue(recursos=recursos, variables=variables)
+    return despliegues
+
+
+def _resolver(valor: object, variables: dict[str, object]) -> object:
+    """Sustituye los `${var.x}` que se puedan resolver. Los demás se quedan como texto."""
+    if not isinstance(valor, str):
+        return valor
+
+    def _valor(m: re.Match[str]) -> str:
+        resuelto = variables.get(m.group(1))
+        return m.group(0) if resuelto is None or isinstance(resuelto, dict) else str(resuelto)
+
+    return _VARIABLE.sub(_valor, valor)
+
+
+def _en(targets: list[str]) -> str:
+    """` en dev, qa`, o nada si el bundle no declara targets."""
+    nombres = [t for t in targets if t != SIN_TARGETS]
+    return f" en {', '.join(nombres)}" if nombres else ""
+
+
+def _orden_de_tipo(tipo: str) -> tuple[int, str]:
+    return (0 if tipo == "pipelines" else 2 if tipo in TIPOS_SIN_DATOS else 1, tipo)
+
+
+def revisar_recursos(raiz: Path, base: str, reporte: Reporte, docs: str) -> None:
+    antes = _despliegues(raiz, base)
+    ahora = _despliegues(raiz, None)
+    # Un target que aparece o desaparece entero no borra nada al desplegar: nadie despliega a un
+    # target que no existe. Se comparan los que existen en las dos revisiones.
+    targets = [t for t in ahora if t in antes]
+
+    desaparecen: dict[tuple[str, str], list[str]] = {}
+    recrean: dict[tuple[str, str, object, object], list[str]] = {}
+    for target in targets:
+        viejo, nuevo = antes[target], ahora[target]
+        for tipo, definiciones in viejo.recursos.items():
+            if not isinstance(definiciones, dict):
+                continue
+            actuales = nuevo.recursos.get(tipo) or {}
+            for clave in definiciones:
+                if clave not in actuales:
+                    desaparecen.setdefault((tipo, clave), []).append(target)
+                elif tipo == "pipelines":
+                    for campo in CAMPOS_QUE_RECREAN:
+                        a = _resolver((definiciones[clave] or {}).get(campo), viejo.variables)
+                        b = _resolver((actuales[clave] or {}).get(campo), nuevo.variables)
+                        if a != b:
+                            recrean.setdefault((clave, campo, a, b), []).append(target)
+
+    for (tipo, clave), donde in sorted(desaparecen.items(), key=lambda x: _orden_de_tipo(x[0][0])):
+        nombre = NOMBRE_DEL_TIPO.get(tipo, f"recurso {tipo}")
+        titulo = f"El {nombre} `{clave}` desaparece{_en(donde)}"
+        if tipo in TIPOS_SIN_DATOS:
+            reporte.add(
+                "AVISO", titulo, "No borra datos, pero si estaba programado, deja de correr."
+            )
+        elif tipo == "pipelines":
+            reporte.add(
+                "DESTRUCTIVO",
+                titulo,
+                CONSECUENCIA_DE_BORRAR[tipo],
+                remedio=(
+                    "Si solo lo estás renombrando, no lo borres: renombra la clave y amarra la "
+                    "nueva al pipeline existente con "
+                    f"`databricks bundle deployment bind <clave> <pipeline-id>`. Ver {docs}."
+                ),
+            )
+        else:
+            reporte.add(
+                "DESTRUCTIVO",
+                titulo,
+                CONSECUENCIA_DE_BORRAR.get(
+                    tipo,
+                    "El siguiente deploy lo borra del workspace. Lo que no esté en el repo "
+                    "(datos, historial, cambios hechos en la interfaz) se pierde.",
+                ),
+                remedio=(
+                    f"Si es lo que quieres, etiqueta el PR con `{ETIQUETA_DESTRUCCION}`. El deploy "
+                    "automático nunca pasa `--auto-approve`: si el bundle pide aprobación, el "
+                    "deploy del merge falla hasta que alguien lo lance con `allow-destructive`. "
+                    "Para sacarlo del bundle sin borrarlo, `databricks bundle deployment unbind` "
+                    f"antes del merge. Ver {docs}."
+                ),
+            )
+
+    for (clave, campo, a, b), donde in recrean.items():
         reporte.add(
             "DESTRUCTIVO",
-            f"El pipeline `{clave}` desaparece",
-            "Al borrarse un pipeline se borran TODAS sus materialized views y streaming tables.",
+            f"El pipeline `{clave}` cambia `{campo}`{_en(donde)}",
+            f"`{a}` → `{b}`. Cambiar este campo obliga a RECREAR el pipeline, "
+            "y al recrearlo se borran sus materialized views y streaming tables.",
             remedio=(
-                "Si solo lo estás renombrando, no lo borres: renombra la clave y amarra la nueva "
-                "al pipeline existente con "
-                f"`databricks bundle deployment bind <clave> <pipeline-id>`. Ver {docs}."
+                "Si el objetivo es mover tablas y no perderlas, considera "
+                "`ALTER STREAMING TABLE ... "
+                'SET TBLPROPERTIES("pipelines.pipelineId"=...)`. '
+                f"Ver {docs}."
             ),
-        )
-
-    for clave in sorted(set(antes) & set(ahora)):
-        for campo in CAMPOS_QUE_RECREAN:
-            viejo, nuevo = antes[clave].get(campo), ahora[clave].get(campo)
-            if viejo != nuevo:
-                reporte.add(
-                    "DESTRUCTIVO",
-                    f"El pipeline `{clave}` cambia `{campo}`",
-                    f"`{viejo}` → `{nuevo}`. Cambiar este campo obliga a RECREAR el pipeline, "
-                    "y al recrearlo se borran sus materialized views y streaming tables.",
-                    remedio=(
-                        "Si el objetivo es mover tablas y no perderlas, considera "
-                        "`ALTER STREAMING TABLE ... "
-                        'SET TBLPROPERTIES("pipelines.pipelineId"=...)`. '
-                        f"Ver {docs}."
-                    ),
-                )
-
-    # Los jobs no guardan datos: borrarlos es recuperable y no merece detener un PR.
-    antes_jobs = _recolectar(raiz, base, "jobs")
-    ahora_jobs = _recolectar(raiz, None, "jobs")
-    for clave in sorted(set(antes_jobs) - set(ahora_jobs)):
-        reporte.add(
-            "AVISO",
-            f"El job `{clave}` desaparece",
-            "No borra datos, pero si estaba programado, deja de correr.",
         )
 
 
@@ -348,7 +534,7 @@ def main() -> int:
 
     reporte = Reporte()
     try:
-        revisar_pipelines(raiz, args.base, reporte, args.docs)
+        revisar_recursos(raiz, args.base, reporte, args.docs)
         revisar_tablas(raiz, args.base, reporte, args.lock or (raiz / "tables.lock"), args.docs)
     except ErrorDeProyecto as exc:
         # Un proveedor roto no puede degradar a "no encontré nada": eso convertiría un error de
